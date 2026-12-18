@@ -11,6 +11,9 @@ from pathlib import Path
 from adsb_admin.alert_config import ALERT_CATEGORIES, ALERT_CHANNELS, AlertSettingsStore
 from adsb_admin.config import RevisionConflict, ValidationError
 
+JOIN_API_KEY = "Token" + "1" * 27
+JOIN_DEVICE_ID = "aB" * 16
+
 
 # exercise one isolated private settings document
 class AlertSettingsStoreTest(unittest.TestCase):
@@ -30,7 +33,7 @@ class AlertSettingsStoreTest(unittest.TestCase):
             "revision": self.store.get_public()["revision"],
             "enabled": enabled,
             "categories": list(ALERT_CATEGORIES),
-            "pushover": {"app_token": "app-secret", "user_key": "user-secret"},
+            "join": {"api_key": JOIN_API_KEY, "device_id": JOIN_DEVICE_ID},
             "smtp": {
                 "host": "smtp.example.com",
                 "port": 465,
@@ -51,36 +54,41 @@ class AlertSettingsStoreTest(unittest.TestCase):
             {category: list(ALERT_CHANNELS) for category in ALERT_CATEGORIES},
             public["category_channels"],
         )
-        self.assertFalse(public["pushover"]["app_token_configured"])
+        self.assertFalse(public["join"]["api_key_configured"])
         self.assertEqual(0o600, os.stat(self.path).st_mode & 0o777)
         self.assertEqual(0o700, os.stat(self.path.parent).st_mode & 0o777)
         serialized = json.dumps(public)
-        self.assertNotIn('app_token"', serialized)
+        self.assertNotIn('api_key"', serialized)
+        self.assertNotIn('device_id"', serialized)
         self.assertNotIn('password"', serialized)
 
     # preserve omitted secrets and clear them only explicitly
     def test_secret_preservation_redaction_and_explicit_clear(self) -> None:
         saved = self.store.update(self.payload())
-        self.assertTrue(saved["pushover"]["app_token_configured"])
+        self.assertTrue(saved["join"]["api_key_configured"])
+        self.assertTrue(saved["join"]["device_id_configured"])
         self.assertTrue(saved["smtp"]["password_configured"])
         replacement = self.payload()
         replacement["revision"] = saved["revision"]
-        replacement["pushover"] = {}
+        replacement["join"] = {"device_id": ""}
         replacement["smtp"].pop("username")
         replacement["smtp"]["password"] = ""
         saved = self.store.update(replacement)
         private = self.store.get_private()
-        self.assertEqual("app-secret", private["pushover"]["app_token"])
+        self.assertEqual(JOIN_API_KEY, private["join"]["api_key"])
+        self.assertEqual(JOIN_DEVICE_ID, private["join"]["device_id"])
         self.assertEqual("smtp-user", private["smtp"]["username"])
         self.assertEqual("smtp-secret", private["smtp"]["password"])
         clear = self.payload()
         clear["revision"] = saved["revision"]
-        clear["pushover"] = {"clear_app_token": True}
+        clear["join"] = {"clear_api_key": True, "clear_device_id": True}
         clear["smtp"]["clear_password"] = True
         clear["smtp"].pop("password")
         saved = self.store.update(clear)
-        self.assertFalse(saved["pushover"]["app_token_configured"])
+        self.assertFalse(saved["join"]["api_key_configured"])
+        self.assertFalse(saved["join"]["device_id_configured"])
         self.assertFalse(saved["smtp"]["password_configured"])
+        self.assertNotIn("join", json.loads(self.path.read_text(encoding="utf-8")))
 
     # require every selected channel before activation
     def test_enable_requires_complete_selected_channel_configuration(self) -> None:
@@ -91,6 +99,53 @@ class AlertSettingsStoreTest(unittest.TestCase):
         self.assertEqual("is required when alerts are enabled", caught.exception.fields["smtp.password"])
         saved = self.store.update(self.payload(enabled=True))
         self.assertTrue(saved["enabled"])
+
+    # preserve active email and route selections when legacy push needs reconfiguration
+    def test_enabled_legacy_push_loads_without_activating_join(self) -> None:
+        legacy = dict(self.payload(enabled=True), schema_version=1)
+        legacy.pop("join")
+        legacy["pushover"] = {"app_token": "old-token", "user_key": "old-key"}
+        self.path.write_text(json.dumps(legacy), encoding="utf-8")
+        loaded = AlertSettingsStore(self.path)
+        expected = {"api_key_configured": False, "device_id_configured": False}
+        self.assertEqual(expected, loaded.get_public()["join"])
+        self.assertEqual(legacy["pushover"], loaded.get_private()["pushover"])
+        self.assertTrue(loaded.get_public()["enabled"])
+        self.assertEqual(legacy["smtp"], loaded.get_private()["smtp"])
+        self.assertEqual(
+            {category: list(ALERT_CHANNELS) for category in ALERT_CATEGORIES},
+            loaded.get_public()["category_channels"],
+        )
+        # require actual Join configuration for new writes, not legacy secrets
+        payload = self.payload(enabled=True)
+        payload["join"] = {}
+        with self.assertRaises(ValidationError) as caught:
+            loaded.update(payload)
+        self.assertIn("join.api_key", caught.exception.fields)
+        self.assertIn("join.device_id", caught.exception.fields)
+        loaded.update(self.payload(enabled=True))
+        self.assertEqual(legacy["pushover"], loaded.get_private()["pushover"])
+        self.assertEqual(
+            JOIN_DEVICE_ID, AlertSettingsStore(self.path, readonly=True).get_private()["join"]["device_id"]
+        )
+
+    # reject URL options and group selectors before accepting private Join destinations
+    def test_join_rejects_malformed_credentials_and_response_markers(self) -> None:
+        # cover case-sensitive field contracts and an ambiguous Apprise target
+        for name, value in (
+            ("api_key", JOIN_API_KEY + "?verify=no"),
+            ("api_key", "A" * 31 + "é"),
+            ("device_id", "group.all"),
+            ("device_id", "pc" + "a" * 30),
+            ("api_key_configured", True),
+            ("device_id_configured", True),
+        ):
+            with self.subTest(name=name):
+                payload = self.payload()
+                payload["join"][name] = value
+                with self.assertRaises(ValidationError) as caught:
+                    self.store.update(payload)
+                self.assertIn(f"join.{name}", caught.exception.fields)
 
     # expose legacy routes without rewriting the version-one file
     def test_legacy_file_loads_selected_categories_to_both_without_rewrite(self) -> None:
@@ -230,7 +285,7 @@ class AlertSettingsStoreTest(unittest.TestCase):
         email["revision"] = 0
         email["categories"] = ["medical"]
         email["category_channels"] = {"military": [], "medical": ["email"], "news": []}
-        email["pushover"] = {"app_token": "", "user_key": ""}
+        email["join"] = {}
         self.assertTrue(email_store.update(email)["enabled"])
 
     # reject unsafe smtp and ambiguous identity controls
@@ -301,7 +356,8 @@ class AlertSettingsStoreTest(unittest.TestCase):
         with self.assertRaises(RevisionConflict) as caught:
             self.store.update(stale)
         serialized = json.dumps(caught.exception.current)
-        self.assertNotIn("app-secret", serialized)
+        self.assertNotIn(JOIN_API_KEY, serialized)
+        self.assertNotIn(JOIN_DEVICE_ID, serialized)
         self.assertNotIn("smtp-secret", serialized)
 
     # retain fail-closed private settings semantics for deeply nested corruption

@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">
+  <title>News sheet</title>
+  <path fill="#fff" fill-rule="evenodd" d="M28 15h53a5 5 0 0 1 5 5v53a8 8 0 0 1-8 8H19a9 9 0 0 1-9-9V33h13V20a5 5 0 0 1 5-5Zm-9 23v34a2 2 0 0 0 4 0V38h-4Zm13-13h45v8H32v-8Zm0 16h19v16H32V41Zm25 0h20v6H57v-6Zm0 10h20v6H57v-6ZM32 64h45v6H32v-6Z"/>
+</svg>

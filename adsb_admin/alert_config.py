@@ -16,9 +16,13 @@ from typing import Any
 from adsb_admin.config import RevisionConflict, ValidationError
 
 ALERT_CATEGORIES = ("military", "medical", "news")
+# retain the durable push route identifier for old settings and delivery history
 ALERT_CHANNELS = ("pushover", "email")
 ALERT_SCHEMA_VERSION = 1
 MAX_OVERRIDES = 2_000
+JOIN_API_KEY_PATTERN = re.compile(r"[A-Za-z0-9]{32}")
+JOIN_DEVICE_ID_PATTERN = re.compile(r"[A-Fa-f0-9]{32}")
+EMPTY_JOIN = {"api_key": "", "device_id": ""}
 ICAO_PATTERN = re.compile(r"^[0-9A-F]{6}$")
 AIRCRAFT_MODEL_PATTERN = re.compile(r"^[A-Z0-9]{2,4}$")
 HOSTNAME_PATTERN = re.compile(
@@ -206,18 +210,18 @@ def _override(value: Any, index: int, fields: dict[str, str]) -> dict[str, Any] 
     return {selector: normalized_selector, "mode": mode, "categories": normalized_categories, "label": label}
 
 
-# validate and merge a public settings write
-def validate_alert_settings(payload: Any, current: dict[str, Any]) -> dict[str, Any]:
+# validate and merge a settings write or release-compatible disk read
+def validate_alert_settings(payload: Any, current: dict[str, Any], *, legacy_disk_push: bool = False) -> dict[str, Any]:
     fields: dict[str, str] = {}
-    expected = frozenset(("revision", "enabled", "categories", "pushover", "smtp", "overrides"))
-    expected_with_routes = expected | {"category_channels"}
+    required = frozenset(("revision", "enabled", "categories", "smtp", "overrides"))
+    allowed = required | {"category_channels", "join", "pushover"}
     # require the public write contract
-    if not isinstance(payload, dict) or frozenset(payload) not in (expected, expected_with_routes):
+    if not isinstance(payload, dict) or not required <= payload.keys() <= allowed:
         raise ValidationError(
             {
                 "settings": (
                     "must contain exactly revision, enabled, categories, optional category_channels, "
-                    "pushover, smtp, and overrides"
+                    "optional join, optional legacy pushover, smtp, and overrides"
                 )
             }
         )
@@ -265,7 +269,8 @@ def validate_alert_settings(payload: Any, current: dict[str, Any]) -> dict[str, 
             else:
                 category_channels[category] = list(ALERT_CHANNELS)
 
-    pushover = payload["pushover"]
+    # retain old write compatibility without ever dispatching through Pushover
+    pushover = payload.get("pushover", {})
     allowed_pushover = frozenset(
         ("app_token", "user_key", "clear_app_token", "clear_user_key", "app_token_configured", "user_key_configured")
     )
@@ -282,6 +287,31 @@ def validate_alert_settings(payload: Any, current: dict[str, Any]) -> dict[str, 
         "app_token": _merged_secret(pushover, current["pushover"], "app_token", "pushover", fields),
         "user_key": _merged_secret(pushover, current["pushover"], "user_key", "pushover", fields),
     }
+
+    join = payload.get("join", {})
+    join_markers = ("api_key_configured", "device_id_configured")
+    allowed_join = {"api_key", "device_id", "clear_api_key", "clear_device_id", *join_markers}
+    # reject unexpected fields without including their names in diagnostics
+    if not isinstance(join, dict) or not join.keys() <= allowed_join:
+        fields["join"] = "contains unsupported fields"
+        join = {}
+    # keep credential presence markers read-only
+    for marker in join_markers:
+        # report only recognized marker names
+        if marker in join:
+            fields[f"join.{marker}"] = "is read-only"
+    previous_join = current.get("join", EMPTY_JOIN)
+    merged_join = {}
+    # check each credential before accepting it into the hardened transport
+    for name, pattern, description in (
+        ("api_key", JOIN_API_KEY_PATTERN, "32 ASCII letters or digits"),
+        ("device_id", JOIN_DEVICE_ID_PATTERN, "a 32-character hexadecimal Join device ID"),
+    ):
+        merged = _merged_secret(join, previous_join, name, "join", fields)
+        # use a single device only and exclude group names and URL syntax
+        if merged and pattern.fullmatch(merged) is None:
+            fields[f"join.{name}"] = f"must be {description}"
+        merged_join[name] = merged
 
     smtp = payload["smtp"]
     allowed_smtp = frozenset(
@@ -358,14 +388,18 @@ def validate_alert_settings(payload: Any, current: dict[str, Any]) -> dict[str, 
         if not selected_channels:
             fields["category_channels"] = "must select at least one route when alerts are enabled"
         required_fields: list[tuple[str, Any]] = []
-        # require push credentials only when a selected type uses push
+        # allow historical enabled push documents to load without converting their credentials
         if "pushover" in selected_channels:
-            required_fields.extend(
-                (
-                    ("pushover.app_token", merged_pushover["app_token"]),
-                    ("pushover.user_key", merged_pushover["user_key"]),
+            # preserve the historical validity check only on legacy disk reads
+            if legacy_disk_push:
+                required_fields.extend(
+                    (
+                        ("pushover.app_token", merged_pushover["app_token"]),
+                        ("pushover.user_key", merged_pushover["user_key"]),
+                    )
                 )
-            )
+            else:
+                required_fields.extend((f"join.{name}", secret) for name, secret in merged_join.items())
         # require smtp credentials only when a selected type uses email
         if "email" in selected_channels:
             required_fields.extend(
@@ -391,6 +425,7 @@ def validate_alert_settings(payload: Any, current: dict[str, Any]) -> dict[str, 
         "categories": normalized_categories,
         "category_channels": category_channels,
         "pushover": merged_pushover,
+        "join": merged_join,
         "smtp": merged_smtp,
         "overrides": normalized_overrides,
     }
@@ -399,6 +434,7 @@ def validate_alert_settings(payload: Any, current: dict[str, Any]) -> dict[str, 
 # remove all secret values from an api response
 def redact_alert_settings(settings: dict[str, Any]) -> dict[str, Any]:
     category_channels = settings.get("category_channels")
+    join = settings.get("join", EMPTY_JOIN)
     # project migration routes even before the legacy file is rewritten
     if "category_channels" not in settings:
         category_channels = _legacy_category_channels(settings.get("categories"))
@@ -407,6 +443,7 @@ def redact_alert_settings(settings: dict[str, Any]) -> dict[str, Any]:
         "enabled": settings["enabled"],
         "categories": copy.deepcopy(settings["categories"]),
         "category_channels": copy.deepcopy(category_channels),
+        "join": {"api_key_configured": bool(join["api_key"]), "device_id_configured": bool(join["device_id"])},
         "pushover": {
             "app_token_configured": bool(settings["pushover"]["app_token"]),
             "user_key_configured": bool(settings["pushover"]["user_key"]),
@@ -468,51 +505,40 @@ class AlertSettingsStore:
         if not readonly:
             os.chmod(self.path, 0o600)
 
-    # validate the complete stored schema
+    # validate the stored schema without rewriting historical settings on read
     def _read_validated(self) -> dict[str, Any]:
         try:
             value = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
             raise RuntimeError("alert settings file is unreadable") from exc
-        expected = frozenset(default_alert_settings())
-        legacy_expected = expected - {"category_channels"}
-        # require the current or legacy first-version internal schema
+        required = frozenset(default_alert_settings()) - {"category_channels"}
+        allowed = required | {"category_channels", "join"}
+        # require the unchanged stored schema plus optional routes and Join credentials
         if (
             not isinstance(value, dict)
-            or frozenset(value) not in (expected, legacy_expected)
+            or not required <= value.keys() <= allowed
             or value.get("schema_version") != ALERT_SCHEMA_VERSION
         ):
             raise RuntimeError("alert settings file has an invalid schema")
         pushover = value.get("pushover")
         smtp = value.get("smtp")
-        # require complete private provider records before redaction
+        join = value.get("join", EMPTY_JOIN)
+        # require complete private provider records before normalization
         if (
             not isinstance(pushover, dict)
             or frozenset(pushover) != frozenset(("app_token", "user_key"))
             or not isinstance(smtp, dict)
             or frozenset(smtp) != frozenset(("host", "port", "username", "password", "from_address", "to_address"))
+            or not isinstance(join, dict)
+            or join.keys() != EMPTY_JOIN.keys()
+            or any(not isinstance(secret, str) for secret in join.values())
         ):
             raise RuntimeError("alert settings file has an invalid schema")
-        public = redact_alert_settings(value)
-        public["pushover"] = {
-            "app_token": value["pushover"].get("app_token"),
-            "user_key": value["pushover"].get("user_key"),
-        }
-        public["smtp"].update({"username": value["smtp"].get("username"), "password": value["smtp"].get("password")})
-        # remove response-only markers before validation
-        for section, markers in (
-            (public["pushover"], ("app_token_configured", "user_key_configured")),
-            (public["smtp"], ("username_configured", "password_configured")),
-        ):
-            # delete each generated marker
-            for marker in markers:
-                section.pop(marker, None)
+        payload = {key: field for key, field in value.items() if key != "schema_version"}
         try:
-            validated = validate_alert_settings(public, default_alert_settings())
+            return validate_alert_settings(payload, default_alert_settings(), legacy_disk_push="join" not in value)
         except ValidationError as exc:
             raise RuntimeError("alert settings file has an invalid schema") from exc
-        validated["revision"] = value["revision"]
-        return validated
 
     # return an isolated private snapshot
     def get_private(self) -> dict[str, Any]:
@@ -552,7 +578,11 @@ class AlertSettingsStore:
                 raise RevisionConflict(redact_alert_settings(self._settings))
             validated = validate_alert_settings(payload, self._settings)
             validated["revision"] = self._settings["revision"] + 1
-            _atomic_write(self.path, validated)
+            persisted = dict(validated)
+            # preserve the old on-disk shape until new credentials are saved
+            if not any(validated["join"].values()):
+                del persisted["join"]
+            _atomic_write(self.path, persisted)
             self._settings = validated
             self._mtime_ns = self.path.stat().st_mtime_ns
             return redact_alert_settings(self._settings)

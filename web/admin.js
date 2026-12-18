@@ -3,19 +3,20 @@
 const NETWORK_IDS = ["adsbexchange", "flightaware", "adsblol", "airplaneslive", "mapflights"];
 const LOCALLY_GENERATED_FEEDER_IDS = new Set(["adsbexchange", "adsblol", "airplaneslive"]);
 const ALERT_CATEGORIES = ["military", "medical", "news"];
+// keep the stored push route identifier for existing selections and history
 const ALERT_CHANNELS = ["pushover", "email"];
 const MAX_ALERT_OVERRIDES = 2000;
 const ALERT_SECRET_FIELDS = {
-  "pushover.app_token": "alerts-pushover-token",
-  "pushover.user_key": "alerts-pushover-user-key",
+  "join.api_key": "alerts-join-api-key",
+  "join.device_id": "alerts-join-device-id",
   "smtp.username": "alerts-smtp-username",
   "smtp.password": "alerts-smtp-password"
 };
 const ALERT_FIELD_ERROR_IDS = {
   categories: "alerts-categories",
   category_channels: "alerts-categories",
-  "pushover.app_token": "alerts-pushover-token",
-  "pushover.user_key": "alerts-pushover-user-key",
+  "join.api_key": "alerts-join-api-key",
+  "join.device_id": "alerts-join-device-id",
   "smtp.host": "alerts-smtp-host",
   "smtp.port": "alerts-smtp-port",
   "smtp.username": "alerts-smtp-username",
@@ -1679,7 +1680,7 @@ function renderAlertStatusUnavailable(message) {
   element("alerts-overall-state").className = "alert-state alert-bad";
   renderAlertHealthCard("worker", "unavailable", message);
   renderAlertHealthCard("source", "unknown", "Local source status is unavailable.");
-  renderAlertHealthCard("pushover", "unknown", "Pushover status is unavailable.");
+  renderAlertHealthCard("pushover", "unknown", "Join push status is unavailable.");
   renderAlertHealthCard("email", "unknown", "Email status is unavailable.");
   element("alerts-1090-state").textContent = "Unknown";
   element("alerts-978-state").textContent = "Unknown";
@@ -1742,7 +1743,7 @@ function renderAlertTest(testValue) {
   }
 
   // render independent channel states
-  for (const [key, label] of [["pushover", "Pushover"], ["email", "Email"]]) {
+  for (const [key, label] of [["pushover", "Push"], ["email", "Email"]]) {
     const channel = alertObject(channels[key]);
     // omit channels until the server reports them
     if (!channel.state) {
@@ -1854,7 +1855,7 @@ function renderAlertSecret(fieldName, configured) {
   element(`${inputId}-state`).textContent = configured === true ? "Configured" : "Not configured";
   const clearButton = element(`${inputId}-clear`);
   clearButton.hidden = configured !== true;
-  clearButton.textContent = `Clear saved ${fieldName === "pushover.app_token" ? "application token" : fieldName === "pushover.user_key" ? "user key" : fieldName === "smtp.username" ? "username" : "password"}`;
+  clearButton.textContent = `Clear saved ${fieldName === "join.api_key" ? "API key" : fieldName === "join.device_id" ? "device ID" : fieldName === "smtp.username" ? "username" : "password"}`;
 }
 
 // unlock alert edits only after canonical hydration and outside saves
@@ -1870,7 +1871,7 @@ function renderAlertConfig(configValue, force = false) {
   }
 
   const config = alertObject(configValue);
-  const pushover = alertObject(config.pushover);
+  const join = alertObject(config.join);
   const smtp = alertObject(config.smtp);
   const categories = Array.isArray(config.categories) ? config.categories : ALERT_CATEGORIES;
   const categoryChannels = alertObject(config.category_channels);
@@ -1889,8 +1890,8 @@ function renderAlertConfig(configValue, force = false) {
     }
   }
 
-  renderAlertSecret("pushover.app_token", pushover.app_token_configured === true);
-  renderAlertSecret("pushover.user_key", pushover.user_key_configured === true);
+  renderAlertSecret("join.api_key", join.api_key_configured === true);
+  renderAlertSecret("join.device_id", join.device_id_configured === true);
   renderAlertSecret("smtp.username", smtp.username_configured === true);
   renderAlertSecret("smtp.password", smtp.password_configured === true);
   element("alerts-smtp-host").value = typeof smtp.host === "string" ? smtp.host : "";
@@ -2332,18 +2333,18 @@ function collectAlertConfig() {
     clear_username: alertSecretActions.get("smtp.username") === "clear",
     clear_password: alertSecretActions.get("smtp.password") === "clear"
   };
-  const pushover = {
-    clear_app_token: alertSecretActions.get("pushover.app_token") === "clear",
-    clear_user_key: alertSecretActions.get("pushover.user_key") === "clear"
+  const join = {
+    clear_api_key: alertSecretActions.get("join.api_key") === "clear",
+    clear_device_id: alertSecretActions.get("join.device_id") === "clear"
   };
 
   // send replacements only when the operator entered them
-  if (alertSecretActions.get("pushover.app_token") === "replace") {
-    pushover.app_token = element("alerts-pushover-token").value;
+  if (alertSecretActions.get("join.api_key") === "replace") {
+    join.api_key = element("alerts-join-api-key").value;
   }
   // send replacements only when the operator entered them
-  if (alertSecretActions.get("pushover.user_key") === "replace") {
-    pushover.user_key = element("alerts-pushover-user-key").value;
+  if (alertSecretActions.get("join.device_id") === "replace") {
+    join.device_id = element("alerts-join-device-id").value;
   }
   // send replacements only when the operator entered them
   if (alertSecretActions.get("smtp.username") === "replace") {
@@ -2357,8 +2358,8 @@ function collectAlertConfig() {
   const selectedChannels = new Set(Object.values(categoryChannels).flat());
   // require push credentials only when push is selected
   if (enabled && selectedChannels.has("pushover") &&
-      (!alertSecretWillBeConfigured("pushover.app_token") || !alertSecretWillBeConfigured("pushover.user_key"))) {
-    throw new Error("Configure both Pushover credentials before enabling alerts.");
+      (!alertSecretWillBeConfigured("join.api_key") || !alertSecretWillBeConfigured("join.device_id"))) {
+    throw new Error("Configure the Join API key and device ID before enabling push alerts.");
   }
   // require smtp credentials only when email is selected
   if (enabled && selectedChannels.has("email") &&
@@ -2367,7 +2368,7 @@ function collectAlertConfig() {
     throw new Error("Configure the SMTP host, credentials, sender and recipient before enabling alerts.");
   }
 
-  return { revision: alertRevision, enabled, categories, category_channels: categoryChannels, pushover, smtp, overrides };
+  return { revision: alertRevision, enabled, categories, category_channels: categoryChannels, join, smtp, overrides };
 }
 
 // save isolated alert configuration without touching station settings
@@ -2456,13 +2457,13 @@ async function handleAlertSave(event) {
 }
 
 // format a channel result without claiming end-device delivery
-function formatHistoryChannel(name, value) {
+function formatHistoryChannel(channelName, value) {
   const channel = alertObject(value);
   const state = typeof channel.state === "string" ? channel.state : "unknown";
 
-  // distinguish provider acceptance from final receipt
+  // avoid attributing old push outcomes to the new provider
   if (state === "accepted") {
-    return name === "Pushover" ? "Accepted by Pushover" : "Accepted by SMTP server";
+    return channelName === "Push" ? "Accepted by push provider" : "Accepted by SMTP server";
   }
 
   // label ambiguous final-send outcomes honestly
@@ -2572,7 +2573,7 @@ function createAlertHistoryEvent(value) {
   channelGrid.className = "history-channels";
   const channels = alertObject(event.channels);
   channelGrid.append(
-    createHistoryChannel("Pushover", channels.pushover || { state: "not_selected" }),
+    createHistoryChannel("Push", channels.pushover || { state: "not_selected" }),
     createHistoryChannel("Email", channels.email || { state: "not_selected" })
   );
   card.append(header, tags, channelGrid);

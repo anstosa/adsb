@@ -230,15 +230,24 @@ finally:
             process.kill();process.wait(timeout=3)
 """
 
+PYTHON_PROBE = "import json,sys; print(json.dumps({'version': '.'.join(map(str,sys.version_info[:2]))}))"
+
 WORKER_PROBE = r"""
-import json,resource,sys,time
+import json,resource,socket,sys,threading,time
 from pathlib import Path
+from urllib.parse import parse_qs
+from apprise.plugins import email,join
+from adsb_admin import alert_delivery,apprise_channels
 from adsb_admin.alert_catalog import AlertCatalog
 from adsb_admin.alert_config import MAX_OVERRIDES
+from adsb_admin.alert_delivery import MAX_PHOTO_RESPONSE_BYTES,send_email,send_join
 from adsb_admin.alert_sources import (AlertSourceMonitor,MAX_DATABASE_MODELS,MAX_DATABASE_PAGES,
     MAX_DATABASE_FETCHES,MAX_AIRCRAFT_METADATA,MAX_OPERATOR_PREFIXES,MAX_TYPE_NAMES)
 from adsb_admin.alert_store import AlertStore,MAX_ENCOUNTERS,MAX_MAINTENANCE_NOTIFICATIONS,MAX_PENDING_EVENTS
 from adsb_admin.alerts import AlertWorker
+
+# count the exact notification plugins against the worker memory cap without any sends
+assert all(Path(plugin.__file__).is_relative_to('/repo/.apprise') for plugin in (email,join))
 
 # exercise the combined maximum exact-aircraft and model watchlist
 override_rows=[]
@@ -390,10 +399,88 @@ counts=store.delivery_counts()
 assert counts['pushover']['pending']==MAX_PENDING_EVENTS,counts
 assert counts['email']['pending']==MAX_PENDING_EVENTS,counts
 assert len(store.active_encounters())==MAX_ENCOUNTERS
+
+photo_url='https://t.plnspttrs.net/fixture/aircraft_t.jpg'
+photo_page='https://www.planespotters.net/photo/12345/aircraft'
+map_url='https://adsb.ballydidean.farm/map/?icao=aa123b'
+photo_calls=[]
+join_calls=[]
+photo_started=threading.Event()
+photo_continue=threading.Event()
+
+# return a maximum-size attributed metadata response without a socket or image download
+def photo_sink(hex_id,timeout):
+    assert (hex_id,timeout)==('aa123b',2.0)
+    photo_calls.append(hex_id)
+    photo_started.set()
+    assert photo_continue.wait(3)
+    content=json.dumps({'photos':[{'thumbnail':{'src':photo_url},'link':photo_page,
+        'photographer':'Fixture Photographer'}]}).encode().ljust(MAX_PHOTO_RESPONSE_BYTES)
+    assert len(content)==64*1024
+    return 200,content
+
+# accept one enriched join request at the fixed transport boundary without external traffic
+def join_sink(query,timeout):
+    values=parse_qs(query)
+    assert values['deviceId']==['b'*32] and timeout>0
+    assert values['smallicon']==['https://adsb.ballydidean.farm/notification-icons/military.png']
+    assert map_url in values['text'][0] and len(values['text'][0])<=1000
+    # require a clickable original photo link only on enriched sends
+    if 'icon' in values:
+        assert values['icon']==[photo_url] and values['url']==[photo_page]
+        assert 'Photo © Fixture Photographer: '+photo_page in values['text'][0]
+        join_calls.append('photo')
+    else:
+        assert values['url']==[map_url]
+        join_calls.append('fallback')
+    return 200,b'{"success":true}'
+
+# provide a fixed public mock resolution with no resolver access
+def smtp_resolver(_host,port,**_kwargs):
+    return [(socket.AF_INET,socket.SOCK_STREAM,6,'',('1.1.1.1',port))]
+
+# capture the actual apprise-prepared email after its pinned transport boundary
+class SMTPSink:
+    # accept only the fixture login
+    def login(self,username,password):
+        assert (username,password)==('fixture','fixture')
+
+    # accept one exact message without a socket
+    def send_message(self,message):
+        assert message['Message-ID']=='<proof@example.invalid>'
+        assert len(message.get_content().rstrip('\n'))==8192
+        return {}
+
+    # finish the fixture SMTP session without external I/O
+    def quit(self):
+        pass
+
+alert_delivery._request_aircraft_photo=photo_sink
+apprise_channels.join_request=join_sink
+push_outcomes=[]
+
+# exercise both push lanes while only one photo resolution can be in flight
+def send_fixture_push():
+    push_outcomes.append(send_join({'api_key':'a'*32,'device_id':'b'*32},title='Fixture',message='B'*1024,
+        url=map_url,notification_type='military',hex_id='AA123B').state)
+
+first_push=threading.Thread(target=send_fixture_push,daemon=True)
+first_push.start()
+try:
+    assert photo_started.wait(2)
+    send_fixture_push()
+finally:
+    photo_continue.set()
+first_push.join(2)
+assert push_outcomes==['accepted','accepted']
+assert photo_calls==['aa123b'] and join_calls==['fallback','photo']
+assert send_email(ConfigStore().get_private()['smtp'],subject='Fixture',body='B'*8192,
+    message_id='<proof@example.invalid>',resolver=smtp_resolver,smtp_factory=lambda *_:SMTPSink()).state=='accepted'
 rss=int(next(line.split()[1] for line in Path('/proc/self/status').read_text().splitlines() if line.startswith('VmRSS:')))
 peak=int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 cgroup_current=int(Path('/sys/fs/cgroup/memory.current').read_text())//1024
-assert rss<98304 and peak<98304 and cgroup_current<98304,(rss,peak,cgroup_current)
+memory_limit=int(Path('/sys/fs/cgroup/memory.max').read_text())
+assert max(rss,peak,cgroup_current)<memory_limit//1024,(rss,peak,cgroup_current)
 snapshot=json.loads(Path('/state/continuity.json').read_text())
 assert len(snapshot['encounters'])==MAX_ENCOUNTERS
 print(json.dumps({'max_encounters':MAX_ENCOUNTERS,'encounters':len(snapshot['encounters']),
@@ -411,7 +498,9 @@ print(json.dumps({'max_encounters':MAX_ENCOUNTERS,'encounters':len(snapshot['enc
     'maintenance_pending':maintenance_counts['pending'],'maintenance_body_bytes':8192,
     'maintenance_channel':'email','maintenance_cap_rejected':maintenance_cap_rejected,
     'rss_kib':rss,'peak_rss_kib':peak,'cgroup_current_kib':cgroup_current,
-    'memory_limit_bytes':100663296,'capacity_error':'state_capacity_exceeded',
+    'memory_limit_bytes':memory_limit,'capacity_error':'state_capacity_exceeded',
+    'apprise_delivery_paths':['email','join'],
+    'join_photo_metadata_bytes':MAX_PHOTO_RESPONSE_BYTES,
     'continuity_complete':True,'network':'none','readonly_root':True,'capabilities':'none'}))
 # stop empty executors and close this fixture database
 for pool in worker._pools.values():
@@ -448,7 +537,7 @@ def _run_json(arguments: list[str], *, timeout: int) -> dict[str, Any]:
 
 
 # validate externally collected production capacity aggregates
-def _load_headroom(path: Path) -> dict[str, Any]:
+def _load_headroom(path: Path, *, planned_kib: int) -> dict[str, Any]:
     value = json.loads(path.read_text())
     expected = frozenset(
         (
@@ -480,7 +569,6 @@ def _load_headroom(path: Path) -> dict[str, Any]:
         or value["oom_events_last_24h"] < 0
     ):
         raise ValueError("invalid production headroom evidence")
-    planned_kib = 224 * 1024
     value["minimum_mem_available_kib"] = min(samples)
     value["planned_incremental_memory_kib"] = planned_kib
     value["residual_after_planned_increment_kib"] = min(samples) - planned_kib
@@ -504,10 +592,58 @@ def _stage_worker_inputs(directory: Path) -> Path:
     for name in ("catalog.json", "catalog-manifest.json", "source-contract.json"):
         shutil.copy2(ROOT / f"deploy/alerts/{name}", alerts / name)
     shutil.copy2(ROOT / "deploy/map-ui.json", root / "deploy/map-ui.json")
+    shutil.copy2(ROOT / "deploy/requirements-apprise.lock", root / "deploy/requirements-apprise.lock")
     # normalize disposable bind permissions like the installer staging contract
     for path in (root, *root.rglob("*")):
         os.chmod(path, 0o755 if path.is_dir() else 0o644)
     return root
+
+
+# stage only hash-locked wheels built for the exact pinned image's interpreter
+def _stage_worker_apprise(root: Path, python_version: str) -> None:
+    # fail closed rather than mixing incompatible native wheels into the proof
+    if python_version not in {"3.12", "3.13", "3.14"}:
+        raise ValueError("worker proof image requires an unsupported Apprise wheel ABI")
+    venv = root.parent / "venv"
+    target = root / ".apprise"
+    subprocess.run([sys.executable, "-I", "-B", "-m", "venv", str(venv)], check=True, timeout=60)
+    subprocess.run(
+        [
+            str(venv / "bin/python"),
+            "-I",
+            "-B",
+            "-m",
+            "pip",
+            "--isolated",
+            "--disable-pip-version-check",
+            "install",
+            "--no-cache-dir",
+            "--no-compile",
+            "--index-url",
+            "https://pypi.org/simple",
+            "--require-hashes",
+            "--only-binary=:all:",
+            "--platform",
+            "manylinux_2_28_x86_64",
+            "--platform",
+            "manylinux2014_x86_64",
+            "--implementation",
+            "cp",
+            "--python-version",
+            python_version,
+            "--target",
+            str(target),
+            "-r",
+            str(root / "deploy/requirements-apprise.lock"),
+        ],
+        env={**os.environ, "PIP_CONFIG_FILE": "/dev/null"},
+        stdout=sys.stderr,
+        check=True,
+        timeout=180,
+    )
+    # let the capability-free fixture read disposable target files under a restrictive umask
+    for path in (target, *target.rglob("*")):
+        path.chmod(0o755 if path.is_dir() else 0o644)
 
 
 # reuse only recent native evidence bound to unchanged decoder and health inputs
@@ -580,7 +716,19 @@ def main() -> int:
         help="reuse recent validated unchanged native evidence while re-running the worker proof",
     )
     arguments = parser.parse_args()
+    sys.path.insert(0, str(ROOT))
+    from adsb_admin.controller import (
+        ALERT_PLANNED_MEMORY_KIB,
+        ALERT_WORKER_MEMORY_MIB,
+        apprise_proof_inputs,
+        validate_source_proof,
+    )
+
     health = (ROOT / "deploy/alerts/source-health.sh").read_text()
+    headroom = _load_headroom(arguments.headroom_json, planned_kib=ALERT_PLANNED_MEMORY_KIB)
+    # refuse local capacity stress before checking the receiver's current headroom
+    if not headroom["headroom_passed"]:
+        raise RuntimeError("production headroom proof failed")
     reused = None
     # re-prove changed worker code without claiming unchanged native fixtures ran again
     if arguments.reuse_native_proof is not None:
@@ -642,6 +790,26 @@ def main() -> int:
     # stage private working-tree files without weakening their repository modes
     with tempfile.TemporaryDirectory(prefix="adsb-worker-proof-") as temporary:
         staged_root = _stage_worker_inputs(Path(temporary))
+        interpreter = _run_json(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--pull=never",
+                "--network=none",
+                "--memory=32m",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges:true",
+                "--entrypoint",
+                "/usr/bin/python3",
+                ULTRAFEEDER_PIN,
+                "-c",
+                PYTHON_PROBE,
+            ],
+            timeout=15,
+        )
+        _stage_worker_apprise(staged_root, interpreter["version"])
         worker = _run_json(
             [
                 "docker",
@@ -649,7 +817,7 @@ def main() -> int:
                 "--rm",
                 "--pull=never",
                 "--network=none",
-                "--memory=96m",
+                f"--memory={ALERT_WORKER_MEMORY_MIB}m",
                 "--read-only",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges:true",
@@ -660,7 +828,7 @@ def main() -> int:
                 "--mount",
                 f"type=bind,src={staged_root},dst=/repo,readonly",
                 "--env",
-                "PYTHONPATH=/repo",
+                "PYTHONPATH=/repo:/repo/.apprise",
                 "--entrypoint",
                 "/usr/bin/python3",
                 ULTRAFEEDER_PIN,
@@ -671,6 +839,7 @@ def main() -> int:
             ],
             timeout=600,
         )
+        worker.update(apprise_proof_inputs(staged_root))
     proof = {
         "schema_version": 1,
         "generated_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
@@ -691,21 +860,21 @@ def main() -> int:
             "proof": native,
         },
         "worker": worker,
-        "production_headroom": _load_headroom(arguments.headroom_json),
-        "production_headroom_transient_audit": _load_headroom(arguments.headroom_audit_json),
+        "production_headroom": headroom,
+        "production_headroom_transient_audit": _load_headroom(arguments.headroom_audit_json, planned_kib=224 * 1024),
     }
     # keep reused native timing distinct from the freshly measured worker and headroom
     if reused is not None:
         proof["native_evidence_generated_at"] = reused["native_evidence_generated_at"]
-    # refuse an artifact that does not prove required deployment headroom
-    if not proof["production_headroom"]["headroom_passed"]:
-        raise RuntimeError("production headroom proof failed")
     # validate the complete newly measured capacity gate before publishing
-    sys.path.insert(0, str(ROOT))
-    from adsb_admin.controller import validate_source_proof
-
     catalog = json.loads((ROOT / "deploy/alerts/catalog-manifest.json").read_text())
-    validate_source_proof(proof, IMAGES, health.encode(), catalog["entry_count"])
+    validate_source_proof(
+        proof,
+        IMAGES,
+        health.encode(),
+        catalog["entry_count"],
+        apprise_source_dir=ROOT,
+    )
     arguments.output.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n")
     print(json.dumps(proof, sort_keys=True))
     return 0

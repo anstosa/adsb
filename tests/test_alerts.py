@@ -6,7 +6,6 @@ import json
 import tempfile
 import time
 import unittest
-import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -45,6 +44,7 @@ class AlertEngineTest(unittest.TestCase):
                 "news": ["pushover", "email"],
             },
             "pushover": {"app_token": "a", "user_key": "u"},
+            "join": {"api_key": "a" * 32, "device_id": "b" * 32},
             "smtp": {
                 "host": "smtp.example.com",
                 "port": 465,
@@ -274,7 +274,7 @@ class AlertEngineTest(unittest.TestCase):
         self.assertEqual(1, len(self.engine.process_samples([sample], self.settings, 1001, 1)))
         jobs = self.store.claim_deliveries(now=1002, config_revision=1, enabled=True)
         with (
-            mock.patch("adsb_admin.alerts.send_pushover", return_value=DeliveryResult("accepted")) as push,
+            mock.patch("adsb_admin.alerts.send_join", return_value=DeliveryResult("accepted")) as push,
             mock.patch("adsb_admin.alerts.send_email", return_value=DeliveryResult("accepted")) as email,
         ):
             # send only through isolated mocked providers
@@ -644,6 +644,28 @@ class AlertDispatchTest(unittest.TestCase):
                 _message_for_job(job),
             )
 
+    # preserve all role labels while choosing a deterministic status symbol
+    def test_push_type_icons_and_multi_role_precedence(self):
+        # prefer medical then military then news and keep operator tests generic
+        for kind, categories, expected in (
+            ("aircraft", ["medical"], "medical"),
+            ("aircraft", ["military"], "military"),
+            ("aircraft", ["news"], "news"),
+            ("aircraft", ["news", "military", "medical"], "medical"),
+            ("aircraft", ["news", "military"], "military"),
+            ("test", ["medical"], "generic"),
+        ):
+            with (
+                self.subTest(kind=kind, categories=categories),
+                mock.patch("adsb_admin.alerts.send_join", return_value=DeliveryResult("accepted")) as push,
+            ):
+                dispatch_delivery(
+                    {"kind": kind, "channel": "pushover", "categories": categories, "hex": "A2CCA7"},
+                    {"join": {"api_key": "a" * 32, "device_id": "b" * 32}},
+                )
+            self.assertEqual(expected, push.call_args.kwargs["notification_type"])
+            self.assertEqual("A2CCA7" if kind == "aircraft" else None, push.call_args.kwargs["hex_id"])
+
     # map all sixteen compass points including north wrapping
     def test_sixteen_point_heading_and_unknown_telemetry(self) -> None:
         directions = (
@@ -692,18 +714,12 @@ class AlertDispatchTest(unittest.TestCase):
                     "bands": ["1090"],
                     "receptions": {"1090": "direct"},
                 }
-                settings = {"pushover": {"app_token": "fixture-app", "user_key": "fixture-user"}}
-                with mock.patch(
-                    "adsb_admin.alert_delivery._pushover_request", return_value=(200, {}, b'{"status":1}')
-                ) as request:
+                settings = {"join": {"api_key": "a" * 32, "device_id": "b" * 32}}
+                with mock.patch("adsb_admin.alerts.send_join", return_value=DeliveryResult("accepted")) as request:
                     result = dispatch_delivery(job, settings)
                 self.assertEqual("accepted", result.state)
-                request.assert_called_once()
-                form = urllib.parse.parse_qs(request.call_args.args[0].decode("utf-8"))
-                self.assertEqual([f"https://adsb.ballydidean.farm/map/?icao={url_hex}"], form["url"])
-                self.assertEqual(["Open aircraft map"], form["url_title"])
-                self.assertEqual(["0"], form["priority"])
-                self.assertIn(hex_id.upper(), form["message"][0])
+                self.assertEqual(f"https://adsb.ballydidean.farm/map/?icao={url_hex}", request.call_args.kwargs["url"])
+                self.assertIn(hex_id.upper(), request.call_args.kwargs["message"])
 
     # omit aircraft links for tests and untrusted identities
     def test_push_links_require_a_genuine_aircraft_with_an_exact_icao(self) -> None:
@@ -725,16 +741,11 @@ class AlertDispatchTest(unittest.TestCase):
                     "bands": ["1090"],
                     "receptions": {"1090": "direct"},
                 }
-                settings = {"pushover": {"app_token": "fixture-app", "user_key": "fixture-user"}}
-                with mock.patch(
-                    "adsb_admin.alert_delivery._pushover_request", return_value=(200, {}, b'{"status":1}')
-                ) as request:
+                settings = {"join": {"api_key": "a" * 32, "device_id": "b" * 32}}
+                with mock.patch("adsb_admin.alerts.send_join", return_value=DeliveryResult("accepted")) as request:
                     result = dispatch_delivery(job, settings)
                 self.assertEqual("accepted", result.state)
-                request.assert_called_once()
-                form = urllib.parse.parse_qs(request.call_args.args[0].decode("utf-8"))
-                self.assertNotIn("url", form)
-                self.assertNotIn("url_title", form)
+                self.assertIsNone(request.call_args.kwargs["url"])
 
 
 # verify independent maintenance scheduling without providers or physical traffic
@@ -835,6 +846,7 @@ class MaintenanceWorkerTest(unittest.TestCase):
         settings.pop("schema_version")
         settings["enabled"] = True
         settings["pushover"] = {"app_token": "fixture", "user_key": "fixture"}
+        settings["join"] = {"api_key": "a" * 32, "device_id": "b" * 32}
         self.config.update(settings)
         with mock.patch.object(self.worker.source_monitor, "poll", return_value=[]) as poll:
             self.worker.run_once()
@@ -1022,7 +1034,7 @@ class MaintenanceWorkerTest(unittest.TestCase):
             "message_id": "<fixture.email@example.com>",
         }
         with mock.patch("adsb_admin.alerts.send_email", return_value=DeliveryResult("accepted")) as email:
-            with mock.patch("adsb_admin.alerts.send_pushover") as push:
+            with mock.patch("adsb_admin.alerts.send_join") as push:
                 result = dispatch_delivery(job, self.config.get_private())
                 self.assertEqual("accepted", result.state)
                 email.assert_called_once()
@@ -1108,6 +1120,7 @@ class AlertWorkerTest(unittest.TestCase):
                 "enabled": True,
                 "categories": ["news"],
                 "pushover": {"app_token": "a", "user_key": "u"},
+                "join": {"api_key": "a" * 32, "device_id": "b" * 32},
                 "smtp": {
                     "host": "smtp.example.com",
                     "port": 465,

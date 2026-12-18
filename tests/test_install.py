@@ -19,7 +19,22 @@ class ReleaseTransactionTests(unittest.TestCase):
         self.assertIn("ReadWritePaths=/var/lib/adsb/alerts", unit)
         self.assertNotIn("docker.sock", unit)
         self.assertNotIn("EnvironmentFile", unit)
-        self.assertIn("MemoryMax=96M", unit)
+        self.assertIn("MemoryMax=128M", unit)
+        self.assertIn("Environment=PYTHONPATH=/opt/adsb/current/.apprise", unit)
+
+    # keep hash-locked dependencies release-local and ready before selection
+    def test_installer_stages_apprise_before_activation(self):
+        root = Path(__file__).parents[1]
+        installer = (root / "deploy/install.sh").read_text(encoding="utf-8")
+        build = installer.index('--target "$APP_RELEASE/.apprise"')
+        smoke = installer.index("runuser -u adsb --", build)
+        activation = installer.index("ACTIVATION_STARTED=true", smoke)
+        self.assertLess(build, smoke)
+        self.assertLess(smoke, activation)
+        self.assertIn("--require-hashes --only-binary=:all:", installer)
+        self.assertIn("python3-venv", installer)
+        stream = (root / "deploy/backup/backup-stream.sh").read_text(encoding="utf-8")
+        self.assertIn('--exclude="$app_path/.apprise"', stream)
 
     # require controller convergence and optional-service health before activation
     def test_activation_uses_full_stack_readiness(self):

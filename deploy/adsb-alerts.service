@@ -9,6 +9,8 @@ Type=simple
 User=adsb
 Group=adsb
 WorkingDirectory=/opt/adsb/current
+# load the immutable release's locked notification plugins
+Environment=PYTHONPATH=/opt/adsb/current/.apprise
 ExecStart=/usr/bin/python3 -B -m adsb_admin.alerts
 Restart=on-failure
 RestartSec=5
@@ -27,7 +29,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=true
 RestrictRealtime=true
 LockPersonality=true
-MemoryMax=96M
+MemoryMax=128M
 UMask=0077
 
 [Install]

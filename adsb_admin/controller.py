@@ -33,6 +33,8 @@ UUID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 MAPFLIGHTS_UUID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 ACTIVATION_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 AUXILIARY_SOURCE_SERVICES = frozenset(("alert-source-1090", "alert-source-978fallback"))
+ALERT_WORKER_MEMORY_MIB = 128
+ALERT_PLANNED_MEMORY_KIB = (2 * 64 + ALERT_WORKER_MEMORY_MIB) * 1024
 MANAGED_SERVICES = (
     frozenset(("ultrafeeder", "proxy", "airspy", "dump978", "piaware", "cloudflared")) | AUXILIARY_SOURCE_SERVICES
 )
@@ -587,8 +589,21 @@ def log_failure(operation, error):
     )
 
 
+# bind the proof to both the dependency lock and the adapter sources sent to the fixture
+def apprise_proof_inputs(source_dir):
+    lock = source_dir / "deploy/requirements-apprise.lock"
+    delivery = source_dir / "adsb_admin/alert_delivery.py"
+    channels = source_dir / "adsb_admin/apprise_channels.py"
+    return {
+        "apprise_lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
+        "apprise_adapter_sha256": hashlib.sha256(delivery.read_bytes() + b"\0" + channels.read_bytes()).hexdigest(),
+    }
+
+
 # validate mandatory exact-pin g0 evidence without executing fixture code
-def validate_source_proof(proof, images, health_bytes, catalog_entries, *, require_model_override_capacity=True):
+def validate_source_proof(
+    proof, images, health_bytes, catalog_entries, *, require_model_override_capacity=True, apprise_source_dir=None
+):
     # reject an incomplete gate with a bounded public diagnostic
     def require(condition):
         if not condition:
@@ -680,11 +695,30 @@ def validate_source_proof(proof, images, health_bytes, catalog_entries, *, requi
         and re.fullmatch(r"[a-f0-9]{64}", native_result["skyaware978_sha256"]) is not None
     )
     worker = proof.get("worker")
-    sandbox(worker, 96 * 1024)
+    require(isinstance(worker, dict))
+    # accept old worker capacity only when recovering the separate unchanged native evidence
+    legacy_native_only = (
+        not require_model_override_capacity and apprise_source_dir is None and "apprise_lock_sha256" not in worker
+    )
+    worker_limit_kib = (96 if legacy_native_only else ALERT_WORKER_MEMORY_MIB) * 1024
+    planned_kib = 224 * 1024 if legacy_native_only else ALERT_PLANNED_MEMORY_KIB
+    sandbox(worker, worker_limit_kib)
+    # bind current measurements to verified offline sends, dependency lock and adapters
+    if not legacy_native_only:
+        require(worker.get("apprise_delivery_paths") == ["email", "join"])
+        require(
+            all(
+                isinstance(worker.get(key), str) and re.fullmatch(r"[a-f0-9]{64}", worker[key]) is not None
+                for key in ("apprise_lock_sha256", "apprise_adapter_sha256")
+            )
+        )
+        # reject deployment or startup with changed worker dependencies or adapters
+        if apprise_source_dir is not None:
+            require(all(worker[key] == digest for key, digest in apprise_proof_inputs(apprise_source_dir).items()))
     expected = {
         "max_encounters": 10000,
         "encounters": 10000,
-        "memory_limit_bytes": 96 * 1024 * 1024,
+        "memory_limit_bytes": worker_limit_kib * 1024,
         "normalized_source_rows": 20000,
         "per_band_source_rows": 10000,
         "pending_event_cap": 1000,
@@ -719,7 +753,7 @@ def validate_source_proof(proof, images, health_bytes, catalog_entries, *, requi
     require(worker.get("capacity_error") == "state_capacity_exceeded")
     # validate both process peak and measured cgroup memory
     for key in ("peak_rss_kib", "cgroup_current_kib"):
-        require(type(worker.get(key)) is int and 0 < worker[key] < 96 * 1024)
+        require(type(worker.get(key)) is int and 0 < worker[key] < worker_limit_kib)
     headroom = proof.get("production_headroom")
     require(isinstance(headroom, dict) and headroom.get("headroom_passed") is True)
     require(type(headroom.get("oom_events_last_24h")) is int and headroom["oom_events_last_24h"] == 0)
@@ -735,11 +769,11 @@ def validate_source_proof(proof, images, health_bytes, catalog_entries, *, requi
         series.append(values)
     require(not any(series[1]) and not any(series[2]))
     minimum = min(series[0])
-    require(minimum - 224 * 1024 >= 256 * 1024)
+    require(minimum - planned_kib >= 256 * 1024)
     expected_capacity = {
         "minimum_mem_available_kib": minimum,
-        "planned_incremental_memory_kib": 224 * 1024,
-        "residual_after_planned_increment_kib": minimum - 224 * 1024,
+        "planned_incremental_memory_kib": planned_kib,
+        "residual_after_planned_increment_kib": minimum - planned_kib,
         "minimum_residual_requirement_kib": 256 * 1024,
     }
     # prevent a success flag from contradicting its measured headroom
@@ -766,7 +800,9 @@ def load_alert_runtime(runtime, resolved_source):
     proof_bytes = proof_path.read_bytes()
     proof = json.loads(proof_bytes)
     catalog = json.loads((resolved_source / "deploy/alerts/catalog-manifest.json").read_bytes())
-    validate_source_proof(proof, runtime["images"], health_bytes, catalog["entry_count"])
+    validate_source_proof(
+        proof, runtime["images"], health_bytes, catalog["entry_count"], apprise_source_dir=resolved_source
+    )
     # retain only the proven immutable fallback selection
     if source_contract["sources"]["978"]["mode"] != "readsb":
         raise ValueError("alert source selection proof does not match the release")

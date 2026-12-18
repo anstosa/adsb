@@ -12,6 +12,8 @@ from adsb_admin.alert_store import AlertStore
 from tests import test_admin_server as fixture
 
 TEST_ORIGIN = fixture.TEST_ORIGIN
+JOIN_API_KEY = "JoinToken" + "1" * 23
+JOIN_DEVICE_ID = "cD" * 16
 
 
 # reuse the existing live authenticated server fixture without duplicating its tests
@@ -33,7 +35,7 @@ class AlertAdminServerTest(unittest.TestCase):
             "revision": revision,
             "enabled": enabled,
             "categories": ["military", "medical", "news"],
-            "pushover": {"app_token": "unique-app-token", "user_key": "unique-user-key"},
+            "join": {"api_key": JOIN_API_KEY, "device_id": JOIN_DEVICE_ID},
             "smtp": {
                 "host": "smtp.example.org",
                 "port": 465,
@@ -84,7 +86,7 @@ class AlertAdminServerTest(unittest.TestCase):
         self.assertEqual(1, config["revision"])
         public = self.request("GET", "/api/admin/alerts/config", headers=headers)[2].decode()
         # never echo any submitted secret through a read or save response
-        for secret in ("unique-app-token", "unique-user-key", "unique-mail-user", "unique-mail-password"):
+        for secret in (JOIN_API_KEY, JOIN_DEVICE_ID, "unique-mail-user", "unique-mail-password"):
             self.assertNotIn(secret, public)
             self.assertNotIn(secret, json.dumps(config))
         self.assertEqual(0, self.server.application.settings.get_public()["revision"])
@@ -123,7 +125,7 @@ class AlertAdminServerTest(unittest.TestCase):
     def test_maintenance_email_projection_is_safe_and_independent(self) -> None:
         headers = self.headers()
         payload = self.payload()
-        payload["pushover"] = {"app_token": "", "user_key": ""}
+        payload["join"] = {}
         self.request("PUT", "/api/admin/alerts/config", payload=payload, headers=headers)
         (self.root / "alerts/worker-status.json").write_text(
             json.dumps(
@@ -172,7 +174,7 @@ class AlertAdminServerTest(unittest.TestCase):
                 if channel == "pushover":
                     payload["smtp"] = {"clear_username": True, "clear_password": True}
                 else:
-                    payload["pushover"] = {"clear_app_token": True, "clear_user_key": True}
+                    payload["join"] = {"clear_api_key": True, "clear_device_id": True}
                 status, _, saved = self.json_request(
                     "PUT", "/api/admin/alerts/config", payload=payload, headers=headers
                 )
@@ -214,7 +216,7 @@ class AlertAdminServerTest(unittest.TestCase):
     def test_maintenance_email_requires_current_worker_contract(self) -> None:
         headers = self.headers()
         payload = self.payload()
-        payload["pushover"] = {"app_token": "", "user_key": ""}
+        payload["join"] = {}
         self.request("PUT", "/api/admin/alerts/config", payload=payload, headers=headers)
         worker_path = self.root / "alerts/worker-status.json"
         worker_path.write_text(

@@ -23,6 +23,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from adsb_admin import maintenance
+from adsb_admin.controller import ALERT_PLANNED_MEMORY_KIB
 from adsb_admin.update_evidence import canonical_hash
 
 LOCK_PATH = Path("/run/lock/adsb/update-worker.lock")
@@ -407,7 +408,7 @@ def collect_headroom(*, sleep=time.sleep) -> dict:
         swap_out.append(max(0, current_swap[1] - previous_swap[1]))
         previous_swap = current_swap
     minimum = min(memory)
-    planned = 224 * 1024
+    planned = ALERT_PLANNED_MEMORY_KIB
     residual = minimum - planned
     oom_events = _oom_events()
     passed = oom_events == 0 and not any(swap_in) and not any(swap_out) and residual >= 256 * 1024

@@ -1,0 +1,357 @@
+--- a/src/adapters/adsb.mjs
++++ b/src/adapters/adsb.mjs
+@@ -128,6 +128,14 @@
+   [`${APPLICATION_ROOT}/deploy/backup/backup-proof.sh`, { mode: 0o755, maximumBytes: 1024 * 1024 }]
+ ]))
+ 
++const APPRISE_UNIT_ENV = 'Environment=PYTHONPATH=/opt/adsb/current/.apprise'
++const APPRISE_ADAPTER_PATH = `${APPLICATION_ROOT}/adsb_admin/apprise_channels.py`
++const APPRISE_LOCK_PATH = `${APPLICATION_ROOT}/deploy/requirements-apprise.lock`
++const APPRISE_APPLICATION_FILES = Object.freeze(new Map([
++  [APPRISE_ADAPTER_PATH, { mode: 0o644, maximumBytes: 1024 * 1024 }],
++  [APPRISE_LOCK_PATH, { mode: 0o644, maximumBytes: 64 * 1024 }]
++]))
++
+ const UPDATE_APPLICATION_FILES = Object.freeze(new Map([
+   ...['update_admin.py', 'update_evidence.py', 'update_worker.py'].map((name) => [`${APPLICATION_ROOT}/adsb_admin/${name}`, { mode: 0o644, maximumBytes: 1024 * 1024 }]),
+   ...['adsb-updater.service', 'adsb-updater.path', 'adsb-activation-recovery.service'].map((name) => [`${APPLICATION_ROOT}/deploy/${name}`, { mode: 0o644, maximumBytes: 64 * 1024 }]),
+@@ -204,15 +212,18 @@
+ }
+ 
+ // validate the complete private alert settings document
+-function validateAlertSettings(settings) {
++function validateAlertSettings(settings, hasAppriseRelease) {
+   const legacyKeys = ['schema_version', 'revision', 'enabled', 'categories', 'pushover', 'smtp', 'overrides']
+-  const currentShape = hasExactKeys(settings, [...legacyKeys, 'category_channels'])
+-  invariant(currentShape || hasExactKeys(settings, legacyKeys), 'CONTENT_INVALID', 'ADS-B alert settings schema differs')
++  const hasJoin = Object.hasOwn(settings, 'join')
++  const hasRoutes = Object.hasOwn(settings, 'category_channels')
++  const expectedKeys = [...legacyKeys, ...(hasRoutes ? ['category_channels'] : []), ...(hasJoin ? ['join'] : [])]
++  invariant(hasExactKeys(settings, expectedKeys), 'CONTENT_INVALID', 'ADS-B alert settings schema differs')
++  invariant(!hasJoin || hasAppriseRelease, 'CONTENT_INVALID', 'ADS-B Join settings lack an Apprise release')
+   invariant(settings.schema_version === 1, 'CONTENT_INVALID', 'ADS-B alert settings version differs')
+   invariant(Number.isInteger(settings.revision) && settings.revision >= 0, 'CONTENT_INVALID', 'ADS-B alert settings revision is invalid')
+   invariant(typeof settings.enabled === 'boolean', 'CONTENT_INVALID', 'ADS-B alert enabled state is invalid')
+   invariant(validAlertCategories(settings.categories, true), 'CONTENT_INVALID', 'ADS-B alert categories are invalid')
+-  const routes = currentShape ? settings.category_channels : Object.fromEntries(ALERT_CATEGORIES.map((category) => [category, settings.categories.includes(category) ? [...ALERT_CHANNELS] : []]))
++  const routes = hasRoutes ? settings.category_channels : Object.fromEntries(ALERT_CATEGORIES.map((category) => [category, settings.categories.includes(category) ? [...ALERT_CHANNELS] : []]))
+   invariant(hasExactKeys(routes, ALERT_CATEGORIES), 'CONTENT_INVALID', 'ADS-B alert routing schema differs')
+   // bind every nonempty category to a unique supported channel subset
+   for (const category of ALERT_CATEGORIES) {
+@@ -223,6 +234,13 @@
+   const selectedChannels = new Set(Object.values(routes).flat())
+   invariant(hasExactKeys(settings.pushover, ['app_token', 'user_key']), 'CONTENT_INVALID', 'ADS-B Pushover settings schema differs')
+   invariant(validAlertSecret(settings.pushover.app_token) && validAlertSecret(settings.pushover.user_key), 'CONTENT_INVALID', 'ADS-B Pushover settings are invalid')
++  // validate a write-only key and one explicit device without interpreting provider URLs
++  if (hasJoin) {
++    const destination = settings.join
++    invariant(hasExactKeys(destination, ['api_key', 'device_id']), 'CONTENT_INVALID', 'ADS-B Join settings schema differs')
++    invariant(typeof destination.api_key === 'string' && (destination.api_key === '' || /^[A-Za-z0-9]{32}$/.test(destination.api_key)), 'CONTENT_INVALID', 'ADS-B Join API key is invalid')
++    invariant(typeof destination.device_id === 'string' && (destination.device_id === '' || /^[A-Fa-f0-9]{32}$/.test(destination.device_id)), 'CONTENT_INVALID', 'ADS-B Join device ID is invalid')
++  }
+   invariant(hasExactKeys(settings.smtp, ['host', 'port', 'username', 'password', 'from_address', 'to_address']), 'CONTENT_INVALID', 'ADS-B SMTP settings schema differs')
+   invariant(
+     typeof settings.smtp.host === 'string' &&
+@@ -256,9 +274,12 @@
+     invariant(selectedChannels.size > 0, 'CONTENT_INVALID', 'ADS-B enabled alerts have no destination')
+     // push-only routes do not require SMTP credentials
+     if (selectedChannels.has('pushover')) {
+-      invariant(settings.pushover.app_token !== '' && settings.pushover.user_key !== '', 'CONTENT_INVALID', 'ADS-B enabled push alerts are incomplete')
++      const complete = hasJoin
++        ? settings.join.api_key !== '' && settings.join.device_id !== ''
++        : settings.pushover.app_token !== '' && settings.pushover.user_key !== ''
++      invariant(complete, 'CONTENT_INVALID', 'ADS-B enabled push alerts are incomplete')
+     }
+-    // email-only routes do not require Pushover credentials
++    // email-only routes do not require push credentials
+     if (selectedChannels.has('email')) {
+       invariant(settings.smtp.host !== '' && settings.smtp.username !== '' && settings.smtp.password !== '' && settings.smtp.from_address !== '' && settings.smtp.to_address !== '', 'CONTENT_INVALID', 'ADS-B enabled email alerts are incomplete')
+     }
+@@ -501,7 +522,7 @@
+ }
+ 
+ // validate the bounded G0 source and resource evidence
+-function validateAlertSourceProof(proof, images, healthDigest, catalogEntries) {
++function validateAlertSourceProof(proof, images, healthDigest, catalogEntries, hasAppriseRelease) {
+   invariant(proof.schema_version === 1 && proof.image === images.ultrafeeder && proof.dump978_image === images.dump978, 'CONTENT_INVALID', 'ADS-B alert source proof identity differs')
+   invariant(proof.health_sha256 === healthDigest, 'CONTENT_INVALID', 'ADS-B alert source health proof differs')
+   invariant(Array.isArray(proof.sources) && proof.sources.length === 2, 'CONTENT_INVALID', 'ADS-B alert source evidence differs')
+@@ -557,19 +578,22 @@
+     'CONTENT_INVALID',
+     'ADS-B native 978 producer evidence differs'
+   )
++  // bind measured memory and headroom to the selected worker generation
++  const workerLimitKiB = (hasAppriseRelease ? 128 : 96) * 1024
++  const plannedKiB = (hasAppriseRelease ? 256 : 224) * 1024
+   const worker = proof.worker
+   invariant(
+     worker !== null && typeof worker === 'object' && !Array.isArray(worker) &&
+-      worker.max_encounters === 10_000 && worker.memory_limit_bytes === 96 * 1024 * 1024 &&
++      worker.max_encounters === 10_000 && worker.memory_limit_bytes === workerLimitKiB * 1024 &&
+       worker.encounters === 10_000 && worker.per_band_source_rows === 10_000 && worker.normalized_source_rows === 20_000 &&
+       worker.pending_event_cap === 1_000 && worker.pending_events === 1_000 && worker.pending_jobs === 2_000 &&
+       worker.continuity_complete === true && worker.provider_dispatches === 0 && worker.catalog_entries === catalogEntries &&
+       worker.capabilities === 'none' && worker.network === 'none' && worker.readonly_root === true &&
+       Array.isArray(worker.channels) && worker.channels.length === 2 && worker.channels[0] === 'email' && worker.channels[1] === 'pushover' &&
+       worker.capacity_error === 'state_capacity_exceeded' &&
+-      Number.isInteger(worker.rss_kib) && worker.rss_kib > 0 && worker.rss_kib < 96 * 1024 &&
+-      Number.isInteger(worker.peak_rss_kib) && worker.peak_rss_kib > 0 && worker.peak_rss_kib < 96 * 1024 &&
+-      Number.isInteger(worker.cgroup_current_kib) && worker.cgroup_current_kib > 0 && worker.cgroup_current_kib < 96 * 1024,
++      Number.isInteger(worker.rss_kib) && worker.rss_kib > 0 && worker.rss_kib < workerLimitKiB &&
++      Number.isInteger(worker.peak_rss_kib) && worker.peak_rss_kib > 0 && worker.peak_rss_kib < workerLimitKiB &&
++      Number.isInteger(worker.cgroup_current_kib) && worker.cgroup_current_kib > 0 && worker.cgroup_current_kib < workerLimitKiB,
+     'CONTENT_INVALID',
+     'ADS-B alert worker proof differs'
+   )
+@@ -582,10 +606,10 @@
+   invariant(Array.isArray(swapIn) && swapIn.length === 5 && swapIn.every((value) => value === 0) && Array.isArray(swapOut) && swapOut.length === 5 && swapOut.every((value) => value === 0), 'CONTENT_INVALID', 'ADS-B production swap samples differ')
+   const minimumAvailable = Math.min(...available)
+   invariant(
+-    minimumAvailable - 224 * 1024 >= 256 * 1024 &&
++    minimumAvailable - plannedKiB >= 256 * 1024 &&
+       headroom.minimum_mem_available_kib === minimumAvailable &&
+-      headroom.planned_incremental_memory_kib === 224 * 1024 &&
+-      headroom.residual_after_planned_increment_kib === minimumAvailable - 224 * 1024 &&
++      headroom.planned_incremental_memory_kib === plannedKiB &&
++      headroom.residual_after_planned_increment_kib === minimumAvailable - plannedKiB &&
+       headroom.minimum_residual_requirement_kib === 256 * 1024,
+     'CONTENT_INVALID',
+     'ADS-B production headroom calculation differs'
+@@ -600,20 +624,44 @@
+ }
+ 
+ // validate alert data and reviewed release evidence without executing it
+-async function validateAlertBundle(root, images) {
++async function validateAlertBundle(root, images, entries) {
++  const hostUnit = await readFile(join(root, 'etc/systemd/system/adsb-alerts.service'))
++  const releaseUnit = await readFile(join(root, `${APPLICATION_ROOT}/deploy/adsb-alerts.service`))
++  invariant(hostUnit.equals(releaseUnit), 'CONTENT_INVALID', 'ADS-B alert service unit differs from the selected release')
++  const hasAppriseRelease = entries.some(({ path }) => APPRISE_APPLICATION_FILES.has(path))
++  invariant(
++    releaseUnit.toString('utf8').split('\n').includes(APPRISE_UNIT_ENV) === hasAppriseRelease,
++    'CONTENT_INVALID',
++    'ADS-B Apprise dependencies and alert unit differ'
++  )
+   const settings = await readJson(join(root, 'var/lib/adsb/config/alerts.json'))
+   const continuity = await readJson(join(root, 'var/lib/adsb/alerts/continuity.json'))
+-  validateAlertSettings(settings)
++  validateAlertSettings(settings, hasAppriseRelease)
+   validateAlertContinuity(continuity)
+   const catalogEntries = await validateAlertCatalog(root)
+   const sourceContract = await readJson(join(root, `${APPLICATION_ROOT}/deploy/alerts/source-contract.json`))
+   validateAlertSourceContract(sourceContract)
+   const sourceHealth = await readFile(join(root, `${APPLICATION_ROOT}/deploy/alerts/source-health.sh`))
+   const sourceProof = await readJson(join(root, `${APPLICATION_ROOT}/deploy/alerts/source-proof.json`))
+-  validateAlertSourceProof(sourceProof, images, createHash('sha256').update(sourceHealth).digest('hex'), catalogEntries)
+-  const hostUnit = await readFile(join(root, 'etc/systemd/system/adsb-alerts.service'))
+-  const releaseUnit = await readFile(join(root, `${APPLICATION_ROOT}/deploy/adsb-alerts.service`))
+-  invariant(hostUnit.equals(releaseUnit), 'CONTENT_INVALID', 'ADS-B alert service unit differs from the selected release')
++  validateAlertSourceProof(sourceProof, images, createHash('sha256').update(sourceHealth).digest('hex'), catalogEntries, hasAppriseRelease)
++  const worker = sourceProof.worker
++  const hasAppriseProof = ['apprise_lock_sha256', 'apprise_adapter_sha256', 'apprise_delivery_paths']
++    .some((key) => Object.hasOwn(worker, key))
++  invariant(hasAppriseProof === hasAppriseRelease, 'CONTENT_INVALID', 'ADS-B Apprise release and source proof differ')
++
++  // bind exact recovery inputs to the recorded transport proof without importing them
++  if (hasAppriseRelease) {
++    const lock = await readFile(join(root, APPRISE_LOCK_PATH))
++    const delivery = await readFile(join(root, `${APPLICATION_ROOT}/adsb_admin/alert_delivery.py`))
++    const adapter = await readFile(join(root, APPRISE_ADAPTER_PATH))
++    invariant(JSON.stringify(worker.apprise_delivery_paths) === '["email","join"]', 'CONTENT_INVALID', 'ADS-B Apprise delivery paths differ')
++    invariant(worker.apprise_lock_sha256 === createHash('sha256').update(lock).digest('hex'), 'CONTENT_INVALID', 'ADS-B Apprise dependency lock digest differs')
++    invariant(
++      worker.apprise_adapter_sha256 === createHash('sha256').update(delivery).update('\0').update(adapter).digest('hex'),
++      'CONTENT_INVALID',
++      'ADS-B Apprise transport adapter digest differs'
++    )
++  }
+   const backupProof = await readFile(join(root, `${APPLICATION_ROOT}/deploy/backup/backup-proof.sh`), 'utf8')
+ 
+   // require the selected proof to bind both private artifacts without queue restore
+@@ -675,7 +723,8 @@
+   const present = [...ALERT_HOST_FILES.keys()].filter((path) => byPath.has(path))
+   // exclude shared legacy files from new-release marker detection
+   const applicationMarkers = [...ALERT_APPLICATION_FILES.keys()].filter((path) => !APPLICATION_REQUIRED.includes(path))
+-  const hasAlertApplication = applicationMarkers.some((path) => byPath.has(path))
++  const hasAppriseApplication = [...APPRISE_APPLICATION_FILES.keys()].some((path) => byPath.has(path))
++  const hasAlertApplication = hasAppriseApplication || applicationMarkers.some((path) => byPath.has(path))
+ 
+   // preserve only genuinely pre-alert backups
+   if (present.length === 0 && !hasAlertApplication) {
+@@ -704,6 +753,14 @@
+     validateReleaseFileEntry(byPath.get(path), expected)
+   }
+ 
++  // require the complete rebuild inputs once any Apprise artifact appears
++  if (hasAppriseApplication) {
++    // apply exact immutable metadata bounds to the module and dependency lock
++    for (const [path, expected] of APPRISE_APPLICATION_FILES) {
++      validateReleaseFileEntry(byPath.get(path), expected)
++    }
++  }
++
+   return true
+ }
+ 
+@@ -884,7 +941,7 @@
+ 
+   // validate optional alerts only through inert data readers
+   if (alertBundle) {
+-    await validateAlertBundle(root, images)
++    await validateAlertBundle(root, images, entries)
+   }
+ 
+   // newer releases bind every root guard to their selected immutable application
+--- a/test/helpers/fixtures.mjs
++++ b/test/helpers/fixtures.mjs
+@@ -154,7 +154,7 @@
+     generated_at: 100,
+     encounters: [{ hex: 'A2CCA7', last_seen_at: 90, current_event_id: null, required_bands: ['1090', '978'], rearmed_at: 95 }]
+   }
+-  const alertUnit = '[Unit]\nDescription=Fixture alert worker\n[Service]\nExecStart=/usr/bin/python3 -B -m adsb_admin.alerts\n'
++  const alertUnit = options.alertUnitContent ?? '[Unit]\nDescription=Fixture alert worker\n[Service]\nExecStart=/usr/bin/python3 -B -m adsb_admin.alerts\n'
+   const sourceHealth = '#!/usr/bin/env bash\nexit 0\n'
+   const alertCatalog = JSON.stringify({
+     schema_version: 1,
+@@ -187,6 +187,9 @@
+       978: { mode: 'readsb', service: 'alert-source-978fallback', input_service: 'dump978', input_port: 30978, protocol: 'uat_in', directory: '978' }
+     }
+   })
++  // generate historical or current proof budgets from the archive generation
++  const appriseProof = options.appriseWorkerProof
++  const plannedKiB = (appriseProof ? 256 : 224) * 1024
+   const alertSourceProof = JSON.stringify({
+     schema_version: 1,
+     image: images.ultrafeeder,
+@@ -218,7 +221,7 @@
+     },
+     worker: {
+       max_encounters: 10_000,
+-      memory_limit_bytes: 96 * 1024 * 1024,
++      memory_limit_bytes: (appriseProof ? 128 : 96) * 1024 * 1024,
+       encounters: 10_000,
+       per_band_source_rows: 10_000,
+       normalized_source_rows: 20_000,
+@@ -234,16 +237,17 @@
+       channels: ['email', 'pushover'],
+       capacity_error: 'state_capacity_exceeded',
+       rss_kib: 54_720,
+-      peak_rss_kib: 74_764,
+-      cgroup_current_kib: 45_224
++      peak_rss_kib: appriseProof ? 107_476 : 74_764,
++      cgroup_current_kib: 45_224,
++      ...appriseProof
+     },
+     production_headroom: {
+       headroom_passed: true,
+       captured_at: '2026-10-05T18:32:16Z',
+       minimum_mem_available_kib: 1_100_000,
+-      planned_incremental_memory_kib: 224 * 1024,
++      planned_incremental_memory_kib: plannedKiB,
+       minimum_residual_requirement_kib: 256 * 1024,
+-      residual_after_planned_increment_kib: 1_100_000 - 224 * 1024,
++      residual_after_planned_increment_kib: 1_100_000 - plannedKiB,
+       oom_events_last_24h: 0,
+       mem_available_kib_samples: [1_100_000, 1_100_000, 1_100_000, 1_100_000, 1_100_000],
+       vmstat_swap_in_kib_per_second: [0, 0, 0, 0, 0],
+@@ -340,7 +344,7 @@
+       ['opt/adsb/current/adsb_admin/alert_admin.py', 'pass\n', 0o644],
+       ['opt/adsb/current/adsb_admin/alert_catalog.py', 'pass\n', 0o644],
+       ['opt/adsb/current/adsb_admin/alert_config.py', 'pass\n', 0o644],
+-      ['opt/adsb/current/adsb_admin/alert_delivery.py', 'pass\n', 0o644],
++      ['opt/adsb/current/adsb_admin/alert_delivery.py', options.alertDeliveryContent ?? 'pass\n', 0o644],
+       ['opt/adsb/current/adsb_admin/alert_sources.py', 'pass\n', 0o644],
+       ['opt/adsb/current/adsb_admin/alert_store.py', 'pass\n', 0o644],
+       ['opt/adsb/current/adsb_admin/alerts.py', 'pass\n', 0o644],
+--- a/test/unit/adapters.test.mjs
++++ b/test/unit/adapters.test.mjs
+@@ -1,5 +1,6 @@
+ import assert from 'node:assert/strict'
+ import { spawn } from 'node:child_process'
++import { createHash } from 'node:crypto'
+ import { access, appendFile, copyFile, mkdir, readFile, readdir, rm, symlink, truncate, writeFile } from 'node:fs/promises'
+ import { join } from 'node:path'
+ import test from 'node:test'
+@@ -169,6 +170,82 @@
+   } finally {
+     await removeTestRoot(root)
+   }
++})
++
++test('U-ARC-ADSB-18 Apprise archives bind private Join settings to complete rebuild input', async () => {
++  const root = await createTestRoot()
++  // clean only this isolated archive and age identity
++  try {
++    const fixture = await createAdsbFixtureConfig(root)
++    const alertUnitContent = '[Service]\nEnvironment=PYTHONPATH=/opt/adsb/current/.apprise\n'
++    const extraFiles = [
++      ['opt/adsb/current/adsb_admin/apprise_channels.py', 'pass\n', 0o644],
++      ['opt/adsb/current/deploy/requirements-apprise.lock', 'apprise==2.4.0\n', 0o644]
++    ]
++    const joinConfig = { api_key: 'Fixture' + 'a'.repeat(25), device_id: 'AB'.repeat(16) }
++    const alertSettings = routedAlertSettings({
++      enabled: true,
++      categories: ['military'],
++      category_channels: { military: ['pushover'], medical: [], news: [] },
++      join: joinConfig
++    })
++    const appriseWorkerProof = {
++      apprise_delivery_paths: ['email', 'join'],
++      apprise_lock_sha256: createHash('sha256').update(extraFiles[1][1]).digest('hex'),
++      apprise_adapter_sha256: createHash('sha256').update('pass\n').update('\0').update(extraFiles[0][1]).digest('hex')
++    }
++    const complete = { alertBundle: true, alertSettings, alertUnitContent, extraFiles, appriseWorkerProof }
++    const result = await verifyAdsbVariant(root, fixture, 'apprise-complete', complete)
++    assert.equal(result.archiveVerified, true)
++    assert.equal(result.healthEligible, true)
++
++    // accept a disabled draft and the still-unmodified legacy configuration after a code-only rollout
++    for (const [index, settings] of [
++      routedAlertSettings({ join: { api_key: '', device_id: joinConfig.device_id } }),
++      routedAlertSettings()
++    ].entries()) {
++      const outcome = await verifyAdsbVariant(root, fixture, `apprise-optional-${index}`, { ...complete, alertSettings: settings })
++      assert.equal(outcome.archiveVerified, true)
++    }
++
++    // reject malformed credentials and reject incomplete active Join even with old credentials
++    for (const [index, invalid] of [
++      { ...joinConfig, api_key: joinConfig.api_key + '?verify=no' },
++      { ...joinConfig, device_id: 'pc' + 'a'.repeat(30) },
++      { ...joinConfig, api_key: '' },
++      { ...joinConfig, device_id: '' },
++      { ...joinConfig, extra: '' }
++    ].entries()) {
++      const settings = { ...alertSettings, join: invalid, pushover: { app_token: 'legacy-app', user_key: 'legacy-user' } }
++      await assert.rejects(verifyAdsbVariant(root, fixture, `apprise-invalid-join-${index}`, { ...complete, alertSettings: settings }), { code: 'CONTENT_INVALID' })
++    }
++
++    // fail closed on missing rebuild files, unbound dependencies, or settings from a newer worker
++    for (const [index, variant] of [
++      { extraFiles: [extraFiles[0]] },
++      { extraFiles: [extraFiles[1]] },
++      { extraFiles: [] },
++      { alertUnitContent: undefined },
++      { alertUnitContent: undefined, extraFiles: [] },
++      { alertUnitContent: undefined, extraFiles: [], alertSettings: routedAlertSettings() },
++      { appriseWorkerProof: undefined },
++      { appriseWorkerProof: { ...appriseWorkerProof, memory_limit_bytes: 96 * 1024 * 1024 } },
++      { appriseWorkerProof: { ...appriseWorkerProof, peak_rss_kib: 128 * 1024 } }
++    ].entries()) {
++      await assert.rejects(verifyAdsbVariant(root, fixture, `apprise-invalid-bundle-${index}`, { ...complete, ...variant }), { code: 'CONTENT_INVALID' })
++    }
++
++    // reject different recovery bytes even when all paths and modes are unchanged
++    for (const [index, [variant, message]] of [
++      [{ extraFiles: [extraFiles[0], [extraFiles[1][0], 'apprise==2.4.1\n', 0o644]] }, 'ADS-B Apprise dependency lock digest differs'],
++      [{ extraFiles: [[extraFiles[0][0], 'quit\n', 0o644], extraFiles[1]] }, 'ADS-B Apprise transport adapter digest differs'],
++      [{ alertDeliveryContent: 'quit\n' }, 'ADS-B Apprise transport adapter digest differs']
++    ].entries()) {
++      await assert.rejects(verifyAdsbVariant(root, fixture, `apprise-altered-dependency-${index}`, { ...complete, ...variant }), { code: 'CONTENT_INVALID', message })
++    }
++  } finally {
++    await removeTestRoot(root)
++  }
+ })
+ 
+ test('U-ARC-01 real age decrypt and pg_restore list validate Weather fixture', async () => {

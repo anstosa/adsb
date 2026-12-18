@@ -33,6 +33,9 @@ MAX_BODY_BYTES = 32 * 1024
 SECURE_SESSION_COOKIE_NAME = "__Host-adsb_admin_session"
 EMBEDDED_SESSION_COOKIE_NAME = "__Host-adsb_admin_embedded_session"
 INSECURE_SESSION_COOKIE_NAME = "adsb_admin_session"
+PUBLIC_NOTIFICATION_ICONS = frozenset(
+    (f"/notification-icons/{name}.png" for name in ("military", "medical", "news", "generic"))
+)
 SECURITY_POLICY = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
@@ -199,8 +202,8 @@ class AdminRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format_string: str, *args: Any) -> None:
         return
 
-    # add common response protections
-    def end_headers(self) -> None:
+    # add common response protections with a narrow exception for public icons
+    def end_headers(self, *, public_icon: bool = False) -> None:
         application = self.server.application
         self.send_header("Content-Security-Policy", application.security_policy)
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -210,7 +213,7 @@ class AdminRequestHandler(BaseHTTPRequestHandler):
         if application.frame_origin is None:
             self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
-        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "cross-origin" if public_icon else "same-origin")
         self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         # describe explicit connection termination
         if self.close_connection:
@@ -630,7 +633,7 @@ class AdminRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store" if candidate.name == "admin.html" else "public, max-age=300")
-        self.end_headers()
+        self.end_headers(public_icon=request_path in PUBLIC_NOTIFICATION_ICONS and content_type == "image/png")
         # omit the body for head requests
         if include_body:
             self.wfile.write(content)

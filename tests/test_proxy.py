@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import re
+import struct
 import unittest
 from urllib.parse import urlsplit
 
@@ -58,6 +59,26 @@ class ProxyTests(unittest.TestCase):
         admin_icon = self.map_resource("/favicon.svg", content_type="image/svg+xml")
         self.assertEqual(map_icon, admin_icon)
         self.assertIn('<path fill="#C8B744"', admin_icon)
+
+    # route public join icons through nginx without an admin session
+    def test_notification_icons_use_public_png_routes(self):
+        origin = urlsplit(os.environ["ADSB_PROXY_TEST_URL"])
+        connection_type = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}[origin.scheme]
+        # require every category icon and the generic test icon
+        for name in ("military", "medical", "news", "generic"):
+            with self.subTest(name=name):
+                connection = connection_type(origin.hostname, origin.port, timeout=10)
+                try:
+                    connection.request("GET", f"/notification-icons/{name}.png")
+                    response = connection.getresponse()
+                    self.assertEqual(200, response.status)
+                    self.assertEqual("image/png", response.getheader("Content-Type"))
+                    self.assertEqual("cross-origin", response.getheader("Cross-Origin-Resource-Policy"))
+                    png_header = response.read(26)
+                    self.assertEqual(b"\x89PNG\r\n\x1a\n", png_header[:8])
+                    self.assertEqual((96, 96, 8, 6), struct.unpack(">IIBB", png_header[16:26]))
+                finally:
+                    connection.close()
 
     # publish sanctuary details above the aircraft list without an extra asset request
     def test_map_sidebar_includes_site_information(self):

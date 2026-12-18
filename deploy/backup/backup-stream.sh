@@ -78,11 +78,13 @@ for path in \
     fi
 done
 
+# regenerate locked dependencies on recovery instead of archiving installed wheels
 # stream only ciphertext to the caller
 /usr/bin/tar --create --format=ustar --file=- \
     --directory "$scratch" backup-manifest.json \
     --directory / \
     --exclude="$app_path/map-ui" \
+    --exclude="$app_path/.apprise" \
     --exclude="$map_path/db-3.14.1715" \
     --exclude="$map_path/config.js" \
     --exclude="$map_path/upintheair.json" \

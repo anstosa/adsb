@@ -77,9 +77,9 @@ function alertConfig(revision = 7, overrides = []) {
     enabled: false,
     categories: ["military", "medical", "news"],
     category_channels: { military: ["pushover", "email"], medical: ["pushover", "email"], news: ["pushover", "email"] },
-    pushover: {
-      app_token_configured: false,
-      user_key_configured: false
+    join: {
+      api_key_configured: false,
+      device_id_configured: false
     },
     smtp: {
       host: "saved.example",
@@ -100,9 +100,9 @@ function acceptedAlertConfig(payload, previous) {
     enabled: payload.enabled === true,
     categories: payload.categories,
     category_channels: payload.category_channels,
-    pushover: {
-      app_token_configured: Boolean(payload.pushover.app_token) || previous.pushover.app_token_configured,
-      user_key_configured: Boolean(payload.pushover.user_key) || previous.pushover.user_key_configured
+    join: {
+      api_key_configured: !payload.join.clear_api_key && (Boolean(payload.join.api_key) || previous.join.api_key_configured),
+      device_id_configured: !payload.join.clear_device_id && (Boolean(payload.join.device_id) || previous.join.device_id_configured)
     },
     smtp: {
       host: payload.smtp.host,
@@ -548,9 +548,9 @@ async function testCategoryRouteSaveAndReload(browser) {
       medical: ["email"],
       news: ["pushover", "email"]
     },
-    pushover: {
-      app_token_configured: true,
-      user_key_configured: true
+    join: {
+      api_key_configured: true,
+      device_id_configured: true
     },
     smtp: {
       ...alertConfig().smtp,
@@ -577,8 +577,8 @@ async function testCategoryRouteSaveAndReload(browser) {
     assert.equal(putRequest.length, 1);
     assert.deepEqual(server.alertConfig.category_channels, savedRoutes);
     assert.deepEqual(server.alertConfig.categories, ["medical", "news"]);
-    assert.equal(server.alertConfig.pushover.app_token_configured, true);
-    assert.equal(server.alertConfig.pushover.user_key_configured, true);
+    assert.equal(server.alertConfig.join.api_key_configured, true);
+    assert.equal(server.alertConfig.join.device_id_configured, true);
     assert.equal(server.alertConfig.smtp.username_configured, true);
     assert.equal(server.alertConfig.smtp.password_configured, true);
     await page.evaluate(async () => window.loadAlertConfig(true));
@@ -665,15 +665,17 @@ async function testSelectedRouteCredentialValidation(browser) {
     {
       name: "pushover",
       routes: { military: ["pushover"], medical: [], news: [] },
+      joinConfigured: true,
       // enter only push credentials
       prepare: async (page) => {
-        await page.locator("#alerts-pushover-token").fill("test-token");
-        await page.locator("#alerts-pushover-user-key").fill("test-user");
+        await page.locator("#alerts-join-api-key").fill("a".repeat(32));
+        await page.locator("#alerts-join-device-id").fill("b".repeat(32));
       }
     },
     {
       name: "email",
       routes: { military: [], medical: ["email"], news: [] },
+      joinConfigured: false,
       // enter only email credentials
       prepare: async (page) => {
         await page.locator("#alerts-smtp-username").fill("test-user");
@@ -697,6 +699,10 @@ async function testSelectedRouteCredentialValidation(browser) {
       await waitForAlertControls(page);
       assert.equal(server.requests.filter((request) => request === "PUT /api/admin/alerts/config").length, 1, `${testCase.name} route did not save`);
       assert.deepEqual(server.alertConfig.category_channels, testCase.routes);
+      assert.equal(server.alertConfig.join.api_key_configured, testCase.joinConfigured);
+      assert.equal(server.alertConfig.join.device_id_configured, testCase.joinConfigured);
+      assert.equal(await page.locator("#alerts-join-api-key").inputValue(), "");
+      assert.equal(await page.locator("#alerts-join-device-id").inputValue(), "");
     } finally {
       await closeScenario(page, server);
     }
@@ -1369,8 +1375,8 @@ async function testHistoryShowsUnselectedChannel(browser) {
   const { page } = await openPage(browser, server);
   try {
     await page.locator(".history-event").waitFor();
-    assert.deepEqual(await page.locator(".history-channel > strong").allTextContents(), ["Pushover", "Email"]);
-    assert.deepEqual(await page.locator(".history-channel > span").allTextContents(), ["Accepted by Pushover", "Not selected"]);
+    assert.deepEqual(await page.locator(".history-channel > strong").allTextContents(), ["Push", "Email"]);
+    assert.deepEqual(await page.locator(".history-channel > span").allTextContents(), ["Accepted by push provider", "Not selected"]);
   } finally {
     await closeScenario(page, server);
   }

@@ -175,7 +175,7 @@ class AlertAdmin:
         current = time.time() if now is None else now
         config = self.settings().get_public()
         configured = {
-            "pushover": config["pushover"]["app_token_configured"] and config["pushover"]["user_key_configured"],
+            "pushover": config["join"]["api_key_configured"] and config["join"]["device_id_configured"],
             "email": config["smtp"]["username_configured"]
             and config["smtp"]["password_configured"]
             and bool(config["smtp"]["host"] and config["smtp"]["from_address"] and config["smtp"]["to_address"]),

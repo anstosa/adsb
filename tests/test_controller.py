@@ -85,7 +85,15 @@ class ControllerTests(unittest.TestCase):
 
     # publish a consistent immutable proof fixture without running containers
     def write_source_proof(self, root):
-        value = json.loads((Path(__file__).parents[1] / "deploy/alerts/source-proof.json").read_text())
+        project = Path(__file__).parents[1]
+        deploy = project / "deploy"
+        value = json.loads((deploy / "alerts/source-proof.json").read_text())
+        (root / "deploy/requirements-apprise.lock").write_bytes((deploy / "requirements-apprise.lock").read_bytes())
+        (root / "adsb_admin").mkdir(exist_ok=True)
+        # retain the measured adapter bytes in the synthetic release
+        for name in ("alert_delivery.py", "apprise_channels.py"):
+            relative = Path("adsb_admin") / name
+            (root / relative).write_bytes((project / relative).read_bytes())
         value["image"] = self.runtime["images"]["ultrafeeder"]
         value["dump978_image"] = self.runtime["images"]["dump978"]
         value["health_sha256"] = hashlib.sha256((root / "deploy/alerts/source-health.sh").read_bytes()).hexdigest()
@@ -136,7 +144,10 @@ class ControllerTests(unittest.TestCase):
         nested_failures = [
             ("worker", "continuity_complete", False),
             ("worker", "provider_dispatches", 1),
-            ("worker", "peak_rss_kib", 98304),
+            ("worker", "peak_rss_kib", 131072),
+            ("worker", "apprise_lock_sha256", None),
+            ("worker", "apprise_adapter_sha256", None),
+            ("worker", "apprise_delivery_paths", ["email"]),
             ("worker", "pending_jobs", 1999),
             ("worker", "maintenance_notification_cap", 999),
             ("worker", "maintenance_notifications", 999),
@@ -846,6 +857,14 @@ class ControllerTests(unittest.TestCase):
             runtime_path = root / "runtime.json"
             runtime_path.write_text(json.dumps(dict(self.runtime, source_dir=str(root), data_dir=str(root))))
             first = load_runtime(runtime_path)
+            # reject measured worker proofs after either locked dependencies or adapter bytes change
+            for relative in ("deploy/requirements-apprise.lock", "adsb_admin/apprise_channels.py"):
+                path = root / relative
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n# different release input\n")
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "selection proof"):
+                    load_runtime(runtime_path)
+                path.write_bytes(original)
             launcher.write_text("second launcher")
             second = load_runtime(runtime_path)
             self.assertNotEqual(first["source_contract_digest"], second["source_contract_digest"])

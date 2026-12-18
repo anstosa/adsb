@@ -8,7 +8,7 @@
     <title>Ballydídean Farm Sanctuary ADS-B</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=goose-photo-trace">
     <link rel="stylesheet" href="/styles.css">
-    <script src="/admin.js?v=mapflights-1" defer></script>
+    <script src="/admin.js?v=join-1" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -184,7 +184,7 @@
           </section>
           <p class="maintenance-note">Security updates may restart receiver services. Reboots are reported for review and are not performed automatically.</p>
           <p class="maintenance-note">Clearly compatible application updates install automatically. Breaking or unknown updates are held for your explicit Install action.</p>
-          <p class="maintenance-note">Email is queued for newly held updates and terminal installation failures when the shared SMTP settings below are configured. Unchanged held candidates are not emailed again, and Pushover is not used.</p>
+          <p class="maintenance-note">Email is queued for newly held updates and terminal installation failures when the shared SMTP settings below are configured. Unchanged held candidates are not emailed again, and Join push is not used.</p>
         </section>
 
         <section class="alerts-shell" aria-labelledby="alerts-heading">
@@ -210,7 +210,7 @@
                 <small id="alerts-source-detail">Status has not loaded.</small>
               </article>
               <article class="alert-health-card">
-                <span class="alert-health-label">Pushover</span>
+                <span class="alert-health-label">Join push</span>
                 <strong id="alerts-pushover-state">Unknown</strong>
                 <small id="alerts-pushover-detail">Status has not loaded.</small>
               </article>
@@ -260,7 +260,7 @@
               <div class="alert-enable-row">
                 <div>
                   <strong>Enable aircraft alerts</strong>
-                  <p>Configure only the delivery channels you select below. Push uses Pushover at normal priority and respects device quiet hours.</p>
+                  <p>Configure only the delivery channels you select below. Apprise sends push alerts to your Join device and handles email separately.</p>
                 </div>
                 <label class="switch-control">
                   <span class="switch-label">Alerts enabled</span>
@@ -294,34 +294,34 @@
 
               <div class="alert-provider-grid">
                 <fieldset class="alert-fieldset provider-card">
-                  <legend>Pushover</legend>
-                  <p class="fieldset-help">Credentials stay private. Saved values are never returned to this browser.</p>
+                  <legend>Join push</legend>
+                  <p class="fieldset-help">Enter your Join API key and one device ID. These values are never returned to this browser.</p>
                   <div class="field">
                     <div class="credential-heading">
-                      <label for="alerts-pushover-token">Application token</label>
-                      <span class="credential-state" id="alerts-pushover-token-state">Not configured</span>
+                      <label for="alerts-join-api-key">API key</label>
+                      <span class="credential-state" id="alerts-join-api-key-state">Not configured</span>
                     </div>
-                    <input id="alerts-pushover-token" type="password" autocomplete="new-password" maxlength="256" placeholder="Leave blank to preserve saved token" aria-describedby="alerts-pushover-token-help alerts-pushover-token-error">
-                    <small id="alerts-pushover-token-help">Enter a value only to add or replace the saved token.</small>
-                    <small class="input-error" id="alerts-pushover-token-error" hidden></small>
-                    <button class="text-button credential-clear" id="alerts-pushover-token-clear" type="button" hidden>Clear saved application token</button>
+                    <input id="alerts-join-api-key" type="password" autocomplete="new-password" maxlength="32" placeholder="Leave blank to preserve saved API key" aria-describedby="alerts-join-api-key-help alerts-join-api-key-error">
+                    <small id="alerts-join-api-key-help">Enter the 32-character API key from Join.</small>
+                    <small class="input-error" id="alerts-join-api-key-error" hidden></small>
+                    <button class="text-button credential-clear" id="alerts-join-api-key-clear" type="button" hidden>Clear saved API key</button>
                   </div>
                   <div class="field">
                     <div class="credential-heading">
-                      <label for="alerts-pushover-user-key">User or group key</label>
-                      <span class="credential-state" id="alerts-pushover-user-key-state">Not configured</span>
+                      <label for="alerts-join-device-id">Device ID</label>
+                      <span class="credential-state" id="alerts-join-device-id-state">Not configured</span>
                     </div>
-                    <input id="alerts-pushover-user-key" type="password" autocomplete="new-password" maxlength="256" placeholder="Leave blank to preserve saved key" aria-describedby="alerts-pushover-user-key-help alerts-pushover-user-key-error">
-                    <small id="alerts-pushover-user-key-help">The normal-priority notification will honor Pushover quiet hours.</small>
-                    <small class="input-error" id="alerts-pushover-user-key-error" hidden></small>
-                    <button class="text-button credential-clear" id="alerts-pushover-user-key-clear" type="button" hidden>Clear saved user key</button>
+                    <input id="alerts-join-device-id" type="password" autocomplete="new-password" maxlength="32" placeholder="Leave blank to preserve saved device ID" aria-describedby="alerts-join-device-id-help alerts-join-device-id-error">
+                    <small id="alerts-join-device-id-help">Enter the 32-character hexadecimal ID of the device that should receive alerts.</small>
+                    <small class="input-error" id="alerts-join-device-id-error" hidden></small>
+                    <button class="text-button credential-clear" id="alerts-join-device-id-clear" type="button" hidden>Clear saved device ID</button>
                   </div>
                 </fieldset>
 
                 <fieldset class="alert-fieldset provider-card">
                   <legend>Email</legend>
-                  <p class="fieldset-help">SMTP connections require verified TLS on port 465 or STARTTLS on port 587.</p>
-                  <p class="fieldset-help">These settings also send software-maintenance email even when aircraft alerts are off. Pushover is not required for maintenance notices.</p>
+                  <p class="fieldset-help">Apprise sends email using verified TLS on port 465 or STARTTLS on port 587.</p>
+                  <p class="fieldset-help">These settings also send software-maintenance email even when aircraft alerts are off. Join push is not required for maintenance notices.</p>
                   <div class="smtp-grid">
                     <div class="field field-wide">
                       <label for="alerts-smtp-host">SMTP hostname</label>

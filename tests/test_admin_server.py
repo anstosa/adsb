@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import secrets
+import struct
 import tempfile
 import threading
 import unittest
@@ -257,10 +258,45 @@ class AdminServerTest(unittest.TestCase):
         self.assertEqual(200, status)
         self.assertIn(b"Admin", content)
         self.assertEqual("no-store", headers["cache-control"])
+        self.assertEqual("same-origin", headers["cross-origin-resource-policy"])
         status, headers, content = self.request("GET", "/favicon.svg")
         self.assertEqual(200, status)
         self.assertEqual("image/svg+xml", headers["content-type"])
+        self.assertEqual("same-origin", headers["cross-origin-resource-policy"])
         self.assertIn(b"<svg", content)
+
+    # expose only generated pngs for notification image fetches
+    def test_public_notification_icons(self) -> None:
+        icons = self.web_root / "notification-icons"
+        icons.mkdir()
+        bodies = set()
+        # verify all four distinct alpha-channel images over unauthenticated http
+        for name in ("military", "medical", "news", "generic"):
+            with self.subTest(name=name):
+                icon = icons / f"{name}.png"
+                icon.write_bytes((PROJECT_ROOT / "web/notification-icons" / icon.name).read_bytes())
+                path = f"/notification-icons/{icon.name}"
+                status, headers, content = self.request("GET", path)
+                self.assertEqual(200, status)
+                self.assertEqual("image/png", headers["content-type"])
+                self.assertEqual("public, max-age=300", headers["cache-control"])
+                self.assertEqual("cross-origin", headers["cross-origin-resource-policy"])
+                self.assertEqual(b"\x89PNG\r\n\x1a\n", content[:8])
+                self.assertEqual((96, 96, 8, 6), struct.unpack(">IIBB", content[16:26]))
+                head_status, head_headers, head_content = self.request("HEAD", path)
+                self.assertEqual(200, head_status)
+                self.assertEqual(str(len(content)), head_headers["content-length"])
+                self.assertEqual("cross-origin", head_headers["cross-origin-resource-policy"])
+                self.assertEqual(b"", head_content)
+                bodies.add(content)
+        self.assertEqual(4, len(bodies))
+        (icons / "not-an-icon.png").write_bytes(next(iter(bodies)))
+        other_status, other_headers, _ = self.request("GET", "/notification-icons/not-an-icon.png")
+        self.assertEqual(200, other_status)
+        self.assertEqual("same-origin", other_headers["cross-origin-resource-policy"])
+        missing_status, missing_headers, _ = self.request("GET", "/notification-icons/missing.png")
+        self.assertEqual(404, missing_status)
+        self.assertEqual("same-origin", missing_headers["cross-origin-resource-policy"])
 
     # verify traversal and escaping symlinks are blocked
     def test_static_traversal_is_rejected(self) -> None:
@@ -276,8 +312,9 @@ class AdminServerTest(unittest.TestCase):
 
     # verify protected reads reject anonymous callers
     def test_admin_reads_require_authentication(self) -> None:
-        status, _, payload = self.json_request("GET", "/api/admin/config")
+        status, headers, payload = self.json_request("GET", "/api/admin/config")
         self.assertEqual(401, status)
+        self.assertEqual("same-origin", headers["cross-origin-resource-policy"])
         self.assertEqual({"error": "authentication_required"}, payload)
         status, _, payload = self.json_request("GET", "/api/admin/status")
         self.assertEqual(401, status)

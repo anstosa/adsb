@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from adsb_admin.alert_catalog import AlertCatalog, normalize_aircraft_model, normalize_icao
 from adsb_admin.alert_config import AlertSettingsStore
-from adsb_admin.alert_delivery import DeliveryResult, send_email, send_pushover
+from adsb_admin.alert_delivery import DeliveryResult, send_email, send_join
 from adsb_admin.alert_store import AlertStore
 from adsb_admin.maintenance import APPLICATION_POLICY, IMAGE_NAMES, OS_SCHEDULE, public_report
 
@@ -31,9 +31,9 @@ def _smtp_configured(settings: dict[str, Any]) -> bool:
 
 
 # require both shared push credentials for requested tests
-def _pushover_configured(settings: dict[str, Any]) -> bool:
-    pushover = settings["pushover"]
-    return all(pushover.get(key) for key in ("app_token", "user_key"))
+def _join_configured(settings: dict[str, Any]) -> bool:
+    join = settings.get("join", {})
+    return all(join.get(key) for key in ("api_key", "device_id"))
 
 
 # identify fixed components whose changed targets lack usable candidate details
@@ -327,7 +327,23 @@ def dispatch_delivery(job: dict[str, Any], settings: dict[str, Any]) -> Delivery
         # link only genuine aircraft with a validated identity
         hex_id = normalize_icao(job.get("hex")) if job["kind"] == "aircraft" else None
         url = f"https://adsb.ballydidean.farm/map/?icao={hex_id.lower()}" if hex_id else None
-        return send_pushover(settings["pushover"], title=title, message=body, url=url)
+        # prefer the medical symbol for overlapping roles without changing delivery selection
+        icon_type = (
+            next(
+                (category for category in ("medical", "military", "news") if category in job.get("categories", ())),
+                "generic",
+            )
+            if job["kind"] == "aircraft"
+            else "generic"
+        )
+        return send_join(
+            settings.get("join", {}),
+            title=title,
+            message=body,
+            url=url,
+            notification_type=icon_type,
+            hex_id=hex_id,
+        )
     # send the independent email channel
     if job["channel"] == "email":
         return send_email(
@@ -994,7 +1010,7 @@ class AlertWorker:
         # collect only providers with complete private credentials
         channels = []
         # test every configured provider independently of category routes
-        if _pushover_configured(settings):
+        if _join_configured(settings):
             channels.append("pushover")
         # retain smtp tests whenever the complete shared transport is configured
         if _smtp_configured(settings):

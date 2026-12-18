@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import smtplib
 import socket
-import ssl
 import tempfile
 import unittest
-import urllib.parse
 from pathlib import Path
 from unittest import mock
 
-from adsb_admin.alert_delivery import resolve_public_addresses, send_email, send_pushover
+from adsb_admin.alert_delivery import resolve_public_addresses, send_email, send_join
 from adsb_admin.alert_store import AlertStore
 
 
@@ -54,107 +51,184 @@ class FakeSMTP:
         self.closed = True
 
 
-# lock fixed Pushover semantics
-class PushoverDeliveryTest(unittest.TestCase):
-    # retry only failures from the explicit pre-request connection phase
-    def test_connection_failures_retry_before_any_request_bytes(self) -> None:
-        # exercise dns tcp and tls failures at the network boundary
-        for error in (socket.gaierror(socket.EAI_AGAIN, "temporary"), ConnectionRefusedError(), ssl.SSLError()):
-            with self.subTest(error=type(error).__name__):
-                connection = mock.Mock()
-                connection.connect.side_effect = error
-                connection.request.side_effect = error
-                with mock.patch("adsb_admin.alert_delivery.http.client.HTTPSConnection", return_value=connection):
-                    result = send_pushover({"app_token": "a", "user_key": "u"}, title="Alert", message="Message")
-                self.assertEqual("retry", result.state)
-                self.assertEqual("provider_unavailable", result.error_code)
-                connection.request.assert_not_called()
-                connection.close.assert_called_once()
+# lock join routing without contacting notification providers
+class JoinDeliveryTest(unittest.TestCase):
+    # use one explicitly selected device with normal priority and verified tls
+    def test_join_settings_and_map_link(self):
+        with mock.patch("adsb_admin.apprise_channels.join_request", return_value=(200, b'{"success":true}')) as post:
+            result = send_join(
+                {"api_key": "a" * 32, "device_id": "b" * 32},
+                title="Aircraft",
+                message="Role alert",
+                url="https://adsb.ballydidean.farm/map/?icao=a2cca7",
+            )
+        self.assertEqual("accepted", result.state)
+        self.assertIn("deviceId=" + "b" * 32, post.call_args.args[0])
+        self.assertIn("priority=0", post.call_args.args[0])
+        from urllib.parse import parse_qs
 
-    # never automatically resend after request transmission becomes uncertain
-    def test_request_write_failure_remains_unknown(self) -> None:
+        self.assertEqual(["https://adsb.ballydidean.farm/map/?icao=a2cca7"], parse_qs(post.call_args.args[0])["url"])
+        self.assertEqual(10.0, post.call_args.args[1])
+
+    # keep the status symbol and attributed thumbnail in their separate join fields
+    def test_aircraft_photo_is_large_icon_with_credit(self):
+        from urllib.parse import parse_qs
+
+        photo = {
+            "icon_url": "https://cdn.planespotters.net/12345/fixture_thumbnail.jpg",
+            "photographer": "Example Photographer",
+            "source_url": "https://www.planespotters.net/photo/12345/example",
+        }
+        with (
+            mock.patch("adsb_admin.alert_delivery.aircraft_photo", return_value=photo) as lookup,
+            mock.patch("adsb_admin.apprise_channels.join_request", return_value=(200, b'{"success":true}')) as request,
+        ):
+            result = send_join(
+                {"api_key": "a" * 32, "device_id": "b" * 32},
+                title="Aircraft",
+                message="Flight details",
+                url="https://adsb.ballydidean.farm/map/?icao=a2cca7",
+                hex_id="A2CCA7",
+                notification_type="medical",
+            )
+        self.assertEqual("accepted", result.state)
+        lookup.assert_called_once_with("A2CCA7")
+        fields = parse_qs(request.call_args.args[0])
+        self.assertEqual([photo["icon_url"]], fields["icon"])
+        self.assertEqual(["https://adsb.ballydidean.farm/notification-icons/medical.png"], fields["smallicon"])
+        self.assertIn("© Example Photographer", fields["text"][0])
+        self.assertIn(photo["source_url"], fields["text"][0])
+        self.assertEqual([photo["source_url"]], fields["url"])
+        self.assertIn("Open aircraft map", fields["text"][0])
+        self.assertNotIn("image", fields)
+
+    # missing invalid or unavailable photo metadata must not prevent ordinary push delivery
+    def test_photo_failure_keeps_type_icon_and_notification(self):
+        from urllib.parse import parse_qs
+
+        # cover the documented fallback and an unexpected optional lookup failure
+        for outcome in (None, {"icon_url": "https://private.invalid/image.jpg"}, TimeoutError()):
+            lookup = (
+                mock.Mock(side_effect=outcome) if isinstance(outcome, Exception) else mock.Mock(return_value=outcome)
+            )
+            with (
+                self.subTest(outcome=type(outcome).__name__),
+                mock.patch("adsb_admin.alert_delivery.aircraft_photo", lookup),
+                mock.patch(
+                    "adsb_admin.apprise_channels.join_request", return_value=(200, b'{"success":true}')
+                ) as request,
+            ):
+                result = send_join(
+                    {"api_key": "a" * 32, "device_id": "b" * 32},
+                    title="Aircraft",
+                    message="Flight details",
+                    url="https://adsb.ballydidean.farm/map/?icao=a2cca7",
+                    hex_id="A2CCA7",
+                    notification_type="military",
+                )
+            self.assertEqual("accepted", result.state)
+            fields = parse_qs(request.call_args.args[0])
+            self.assertNotIn("icon", fields)
+            self.assertNotIn("image", fields)
+            self.assertEqual(["https://adsb.ballydidean.farm/notification-icons/military.png"], fields["smallicon"])
+
+    # generic operator tests never perform aircraft photo lookups
+    def test_generic_test_has_small_icon_without_photo_lookup(self):
+        from urllib.parse import parse_qs
+
+        with (
+            mock.patch("adsb_admin.alert_delivery.aircraft_photo") as lookup,
+            mock.patch("adsb_admin.apprise_channels.join_request", return_value=(200, b'{"success":true}')) as request,
+        ):
+            result = send_join(
+                {"api_key": "a" * 32, "device_id": "b" * 32}, title="ADS-B notification test", message="Test"
+            )
+        self.assertEqual("accepted", result.state)
+        lookup.assert_not_called()
+        fields = parse_qs(request.call_args.args[0])
+        self.assertEqual(["https://adsb.ballydidean.farm/notification-icons/generic.png"], fields["smallicon"])
+        self.assertNotIn("icon", fields)
+
+    # a successful http exchange is not proof of join acceptance
+    def test_http_200_rejection_is_failed_and_malformed_response_unknown(self):
+        # retain ambiguous outcomes without automatic duplicate delivery
+        for response in (b'{"success":false}', b"{}", b"not-json"):
+            with (
+                self.subTest(response=response),
+                mock.patch("adsb_admin.apprise_channels.join_request", return_value=(200, response)) as request,
+            ):
+                result = send_join({"api_key": "a" * 32, "device_id": "b" * 32}, title="Test", message="Body")
+                self.assertEqual("failed" if response == b'{"success":false}' else "unknown", result.state)
+                request.assert_called_once()
+
+    # keep the transport fixed-origin bounded and unable to follow redirects
+    def test_join_request_is_bounded_and_closes(self):
+        from adsb_admin.apprise_channels import join_request
+
+        response = mock.Mock(status=302)
+        response.read.return_value = b"x" * 65_537
         connection = mock.Mock()
-        connection.request.side_effect = socket.timeout()
-        with mock.patch("adsb_admin.alert_delivery.http.client.HTTPSConnection", return_value=connection):
-            result = send_pushover({"app_token": "a", "user_key": "u"}, title="Alert", message="Message")
-        self.assertEqual("unknown", result.state)
-        self.assertEqual("transport_outcome_unknown", result.error_code)
+        connection.getresponse.return_value = response
+        with mock.patch("http.client.HTTPSConnection", return_value=connection) as factory:
+            status, content = join_request("apikey=fixture", 10)
+        self.assertEqual((302, b""), (status, content))
+        self.assertEqual("joinjoaomgcd.appspot.com", factory.call_args.args[0])
+        self.assertEqual(443, factory.call_args.args[1])
+        self.assertEqual(10, factory.call_args.kwargs["timeout"])
+        self.assertTrue(factory.call_args.kwargs["context"].check_hostname)
+        response.read.assert_called_once_with(65_537)
+        connection.request.assert_called_once()
         connection.close.assert_called_once()
 
-    # convert quota epochs without changing relative retry guidance
-    def test_quota_epoch_and_relative_retry_guidance(self) -> None:
-        # preserve the provider's separate absolute and relative header semantics
-        for headers, expected in (
-            ({"x-limit-app-reset": "1010"}, 10),
-            ({"retry-after": "15"}, 15),
-            ({"x-limit-app-reset": "990"}, 5),
-            ({"x-limit-app-reset": "invalid"}, 60),
-            ({"x-limit-app-reset": "inf"}, 60),
-            ({"x-limit-app-reset": "invalid", "retry-after": "20"}, 20),
-            ({"retry-after": "Thu, 01 Jan 1970 00:16:55 GMT"}, 15),
+    # keep provider credentials out of debug logs even during successful delivery
+    def test_join_credentials_are_not_logged(self):
+        with (
+            self.assertLogs("apprise", level="DEBUG") as logs,
+            mock.patch("adsb_admin.apprise_channels.join_request", return_value=(200, b'{"success":true}')),
         ):
-            with self.subTest(headers=headers), mock.patch("adsb_admin.alert_delivery.time.time", return_value=1000):
-                result = send_pushover(
-                    {"app_token": "a", "user_key": "u"},
-                    title="Alert",
-                    message="Message",
-                    requester=lambda _body, _timeout: (429, headers, b""),
-                )
-                self.assertEqual("retry", result.state)
-                self.assertEqual(expected, result.retry_after)
+            send_join({"api_key": "a" * 32, "device_id": "b" * 32}, title="Test", message="Body")
+        self.assertNotIn("a" * 32, "\n".join(logs.output))
+        self.assertNotIn("b" * 32, "\n".join(logs.output))
 
-    # require normal priority and documented acceptance
-    def test_accepts_only_http_200_status_one_at_normal_priority(self) -> None:
-        captured = {}
+    # reject incomplete configuration without constructing a provider request
+    def test_invalid_configuration_never_sends(self):
+        with mock.patch("adsb_admin.apprise_channels.join_request") as post:
+            result = send_join({"api_key": "old-pushover-token", "device_id": "all"}, title="Test", message="Body")
+        self.assertEqual("failed", result.state)
+        post.assert_not_called()
 
-        # accept one in-process provider request
-        def requester(body: bytes, timeout: float):
-            captured.update(urllib.parse.parse_qs(body.decode("utf-8")))
-            self.assertGreater(timeout, 0)
-            return 200, {}, json.dumps({"status": 1, "request": "opaque"}).encode("utf-8")
-
-        result = send_pushover(
-            {"app_token": "secret-app", "user_key": "secret-user"},
-            title="Local aircraft",
-            message="Role alert",
-            requester=requester,
-        )
-        self.assertEqual("accepted", result.state)
-        self.assertEqual(["0"], captured["priority"])
-        self.assertEqual(["secret-app"], captured["token"])
-
-    # distinguish pre-acceptance provider failures and ambiguous transport failures
-    def test_retry_failure_and_unknown_outcomes(self) -> None:
-        unavailable = send_pushover(
-            {"app_token": "a", "user_key": "u"},
-            title="Title",
-            message="Message",
-            requester=lambda _body, _timeout: (503, {}, b""),
-        )
-        rejected = send_pushover(
-            {"app_token": "a", "user_key": "u"},
-            title="Title",
-            message="Message",
-            requester=lambda _body, _timeout: (302, {"location": "https://elsewhere.invalid"}, b""),
-        )
-
-        # emulate an ambiguous post-send timeout
-        def timeout(_body: bytes, _timeout: float):
-            raise socket.timeout()
-
-        unknown = send_pushover(
-            {"app_token": "a", "user_key": "u"},
-            title="Title",
-            message="Message",
-            requester=timeout,
-        )
-        self.assertEqual("retry", unavailable.state)
-        self.assertEqual("failed", rejected.state)
-        self.assertEqual("unknown", unknown.state)
+    # do not automatically resend possibly accepted requests
+    def test_failure_is_unknown(self):
+        with mock.patch("adsb_admin.apprise_channels.join_request", return_value=(503, b"{}")):
+            result = send_join({"api_key": "a" * 32, "device_id": "b" * 32}, title="Test", message="Body")
+        self.assertEqual("unknown", result.state)
 
 
 # lock public-only tls smtp behavior
 class EmailDeliveryTest(unittest.TestCase):
+    # reject malformed headers before resolution or smtp activity
+    def test_invalid_message_headers_fail_before_resolution_or_smtp(self):
+        resolver, factory = mock.Mock(), mock.Mock()
+        identity = "<example@adsb.ballydidean.farm>"
+        # retain every public subject boundary before message formatting
+        invalid = [(subject, identity) for subject in ("", "x" * 201, "bad\rheader", "bad\nheader")]
+        # retain each stable message identity boundary as well as the subject checks
+        invalid += [("Alert", value) for value in ("bad", "<bad", "bad>", "<bad\rid>", "<bad\nid>")]
+        # preserve the public validation contract without contacting any provider
+        for subject, message_id in invalid:
+            with self.subTest(subject=subject, message_id=message_id):
+                result = send_email(
+                    smtp_config(),
+                    subject=subject,
+                    body="Body",
+                    message_id=message_id,
+                    resolver=resolver,
+                    smtp_factory=factory,
+                )
+                self.assertEqual(("failed", "invalid_message"), (result.state, result.error_code))
+        resolver.assert_not_called()
+        factory.assert_not_called()
+
     # retain a real durable retry lease after temporary pre-send dns failure
     def test_temporary_dns_failure_remains_retryable_in_the_store(self) -> None:
         # emulate an unavailable resolver without contacting any provider
@@ -255,6 +329,24 @@ class EmailDeliveryTest(unittest.TestCase):
         self.assertEqual("<event.email@adsb.ballydidean.farm>", client.message["Message-ID"])
         self.assertEqual(("operator", "secret"), client.credentials)
         self.assertTrue(client.closed)
+
+    # retain all previously supported smtp addresses and exactly one stable message id
+    def test_apprise_preserves_rfc_mailboxes_and_plain_text(self):
+        client = FakeSMTP()
+        config = {**smtp_config(), "from_address": "ops'tag@example.com", "to_address": "recipient'tag@example.net"}
+        result = send_email(
+            config,
+            subject="Test",
+            body="literal \nmessage",
+            message_id="<stable@example.com>",
+            resolver=self.public_resolver,
+            smtp_factory=lambda *_args: client,
+        )
+        self.assertEqual("accepted", result.state)
+        self.assertEqual(config["from_address"], client.message["From"])
+        self.assertEqual(config["to_address"], client.message["To"])
+        self.assertEqual(["<stable@example.com>"], client.message.get_all("Message-ID"))
+        self.assertEqual("literal \nmessage", client.message.get_content().rstrip("\n"))
 
     # mark ambiguous disconnects unknown and authentication failures permanent
     def test_unknown_disconnect_and_permanent_authentication_failure(self) -> None:

@@ -29,6 +29,9 @@ class DisposableContainerTests(unittest.TestCase):
         # return recorded fixture evidence only at the external execution boundary
         def run_json(arguments, *, timeout):
             commands.append(arguments)
+            # report the isolated image's interpreter before dependency staging
+            if RUNNER.PYTHON_PROBE in arguments:
+                return {"version": "3.13"}
             if RUNNER.READSB_PROBE in arguments:
                 return prior["sources"][0 if arguments[-2] == "1090" else 1]
             if RUNNER.NATIVE_PROBE in arguments:
@@ -39,6 +42,7 @@ class DisposableContainerTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.object(RUNNER, "_run_json", side_effect=run_json),
             patch.object(RUNNER, "_load_headroom", return_value=prior["production_headroom"]),
+            patch.object(RUNNER, "_stage_worker_apprise") as stage_apprise,
             patch("sys.stdout", new_callable=io.StringIO),
         ):
             output = Path(directory) / "proof.json"
@@ -56,7 +60,9 @@ class DisposableContainerTests(unittest.TestCase):
             ):
                 self.assertEqual(RUNNER.main(), 0)
             self.assertTrue(output.is_file())
-        self.assertEqual(len(commands), 4)
+            self.assertEqual(json.loads(output.read_text())["worker"]["join_photo_metadata_bytes"], 65_536)
+        self.assertEqual(len(commands), 5)
+        self.assertEqual(stage_apprise.call_args.args[1], "3.13")
         # inspect the real argv for both readers native decoder and worker
         for arguments in commands:
             self.assertEqual(arguments[:2], ["docker", "run"])
@@ -71,7 +77,8 @@ class DisposableContainerTests(unittest.TestCase):
                 self.assertIn(flag, arguments)
             self.assertNotIn("--publish", arguments)
             self.assertNotIn("--privileged", arguments)
-        self.assertIn("--memory=96m", commands[-1])
+        self.assertIn("--memory=128m", commands[-1])
+        self.assertIn("PYTHONPATH=/repo:/repo/.apprise", commands[-1])
         self.assertIn(RUNNER.WORKER_PROBE, commands[-1])
 
     # keep embedded fixture programs syntactically valid before remote execution
@@ -84,10 +91,13 @@ class DisposableContainerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = RUNNER._stage_worker_inputs(Path(directory))
             for relative in (
+                "adsb_admin/alert_delivery.py",
+                "adsb_admin/apprise_channels.py",
                 "deploy/alerts/catalog.json",
                 "deploy/alerts/catalog-manifest.json",
                 "deploy/alerts/source-contract.json",
                 "deploy/map-ui.json",
+                "deploy/requirements-apprise.lock",
             ):
                 self.assertEqual((ROOT / relative).read_bytes(), (root / relative).read_bytes())
                 self.assertEqual(0o644, (root / relative).stat().st_mode & 0o777)

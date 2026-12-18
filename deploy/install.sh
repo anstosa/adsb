@@ -111,7 +111,7 @@ fi
 
 # reject a managed transition when the installed bootstrap contract is incomplete
 if [[ "$INSTALL_MODE" == update || "$INSTALL_MODE" == rollback-map-flights ]]; then
-    REQUIRED_UPDATE_COMMANDS=(docker flock install python3 systemctl systemd-analyze tar)
+    REQUIRED_UPDATE_COMMANDS=(docker flock install mktemp python3 runuser systemctl systemd-analyze tar)
     # require every command used by immutable staging and activation
     for command in "${REQUIRED_UPDATE_COMMANDS[@]}"; do
         command -v "$command" >/dev/null || {
@@ -152,7 +152,8 @@ fi
 if [[ "$INSTALL_MODE" == install ]]; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
-    apt-get install --no-install-recommends -y docker.io docker-compose-v2 python3 ca-certificates curl unattended-upgrades age
+    apt-get install --no-install-recommends -y docker.io docker-compose-v2 python3 python3-venv \
+        ca-certificates curl unattended-upgrades age
     systemctl enable --now docker
 
     # use a dedicated unprivileged web account without Docker group membership
@@ -190,6 +191,7 @@ CURRENT_CODE=""
 PREVIOUS_MAP=""
 LEGACY_LAYOUT=false
 TEMP_PATHS=()
+APPRISE_BUILD_DIR=""
 
 # retain prior unit state for rollback and durable crash recovery
 TIMER_UNITS=(adsb-maintenance.timer apt-daily.timer apt-daily-upgrade.timer)
@@ -258,6 +260,10 @@ cleanup_install() {
     for temporary in "${TEMP_PATHS[@]}"; do
         rm -f -- "$temporary"
     done
+    # discard only this installer's private build environment
+    if [[ -n "$APPRISE_BUILD_DIR" ]]; then
+        rm -rf -- "$APPRISE_BUILD_DIR"
+    fi
     # remove pre-journal rollback data only when no recovery failed
     if [[ "$ACTIVATION_STARTED" != true && "$rollback_failed" != true ]]; then
         rm -rf -- "$ROLLBACK_DIR"
@@ -307,6 +313,36 @@ find "$APP_RELEASE" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
 find "$APP_RELEASE" -type d -name __pycache__ -empty -delete
 chown -R root:root "$APP_RELEASE"
 chmod -R go-w "$APP_RELEASE"
+# rebuild dependencies from the release lock without a mutable shared environment
+if [[ "$INSTALL_MODE" != rollback-map-flights || -f "$APP_RELEASE/deploy/requirements-apprise.lock" ]]; then
+    # require an operator bootstrap before managed updates from pre-Apprise releases
+    if ! /usr/bin/python3 -I -B -c 'import ensurepip, venv' 2>/dev/null; then
+        printf '%s\n' 'Apprise staging requires the python3-venv bootstrap package' >&2
+        exit 1
+    fi
+    APPRISE_BUILD_DIR=$(mktemp -d /tmp/adsb-apprise-build.XXXXXXXX)
+    /usr/bin/python3 -I -B -m venv "$APPRISE_BUILD_DIR/venv"
+    (
+        umask 022
+        PIP_CONFIG_FILE=/dev/null "$APPRISE_BUILD_DIR/venv/bin/python" -I -B -m pip --isolated \
+            --disable-pip-version-check install --no-cache-dir --no-compile \
+            --index-url https://pypi.org/simple --require-hashes --only-binary=:all: \
+            --target "$APP_RELEASE/.apprise" -r "$APP_RELEASE/deploy/requirements-apprise.lock"
+    )
+    chmod -R u=rwX,go=rX "$APP_RELEASE/.apprise"
+    # verify the copied plugins are readable by the live worker without contacting any providers
+    runuser -u adsb -- /usr/bin/python3 -I -B - "$APP_RELEASE/.apprise" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from apprise.plugins import email, join
+
+# reject imports that fell through to a global package
+if any(not Path(plugin.__file__).is_relative_to(sys.argv[1]) for plugin in (email, join)):
+    raise SystemExit("Apprise plugins were not loaded from the staged release")
+PY
+fi
 # reuse the selected immutable map without downloading a new source during downgrade
 if [[ "$INSTALL_MODE" == rollback-map-flights ]]; then
     rollback_map=$(readlink -f "$SOURCE_DIR/map-ui")
@@ -380,7 +416,12 @@ if proof_path.stat().st_size > 64 * 1024:
 proof = json.loads(proof_path.read_text(encoding="utf-8"))
 images = json.loads((release / "deploy/images.json").read_text(encoding="utf-8"))
 catalog = json.loads((release / "deploy/alerts/catalog-manifest.json").read_text(encoding="utf-8"))
-validate_source_proof(proof, images, (release / "deploy/alerts/source-health.sh").read_bytes(), catalog["entry_count"])
+lock = release / "deploy/requirements-apprise.lock"
+# pass lock binding only to releases that know about Apprise
+lock_argument = {"apprise_source_dir": release} if lock.is_file() else {}
+validate_source_proof(
+    proof, images, (release / "deploy/alerts/source-health.sh").read_bytes(), catalog["entry_count"], **lock_argument
+)
 captured = datetime.strptime(proof["production_headroom"]["captured_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
 # require fresh capacity for new code while retaining already-reviewed rollback evidence
 if sys.argv[2] != "rollback-map-flights" and not 0 <= (datetime.now(timezone.utc) - captured).total_seconds() <= 86400:
